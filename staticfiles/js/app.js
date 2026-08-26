@@ -342,6 +342,15 @@ function applyUserRoleUI() {
         appState.activeClockUser = appState.employees.find(e => e.id == user.id);
         updateClockWidgetStatus();
     }
+
+    // Toggle admin-only settings sections
+    document.querySelectorAll('.admin-only').forEach(el => {
+        if (user.role === 'admin') {
+            el.classList.remove('hidden');
+        } else {
+            el.classList.add('hidden');
+        }
+    });
 }
 
 
