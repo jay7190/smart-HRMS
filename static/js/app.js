@@ -1300,9 +1300,11 @@ async function loadLeaveManagement() {
         if (appState.currentUser && appState.currentUser.role === 'admin') {
             applyLeaveCard.classList.add('hidden');
             leaveBodyLayout.classList.add('admin-view');
+            leaveBodyLayout.style.gridTemplateColumns = '1fr';
         } else {
             applyLeaveCard.classList.remove('hidden');
             leaveBodyLayout.classList.remove('admin-view');
+            leaveBodyLayout.style.gridTemplateColumns = '';
         }
     }
 
