@@ -76,6 +76,19 @@ async function initApp() {
     lucide.createIcons();
 }
 
+function getPageIdFromPath() {
+    const path = window.location.pathname;
+    if (path.includes('/dashboard')) return 'dashboard';
+    if (path.includes('/employees')) return 'employees';
+    if (path.includes('/profile')) return 'profile';
+    if (path.includes('/leave-manager')) return 'leave';
+    if (path.includes('/attendance')) return 'attendance';
+    if (path.includes('/payroll')) return 'payroll';
+    if (path.includes('/careers')) return 'careers';
+    if (path.includes('/settings')) return 'settings';
+    return null;
+}
+
 // Check session
 function checkSession() {
     const userStr = localStorage.getItem('currentUser');
@@ -83,10 +96,25 @@ function checkSession() {
         appState.currentUser = JSON.parse(userStr);
         document.getElementById('login-overlay-page').classList.remove('active');
         applyUserRoleUI();
-        if (appState.currentUser.role === 'admin') {
-            openPage('dashboard');
+        
+        const initialPage = getPageIdFromPath();
+        if (initialPage) {
+            // Verify if employee is trying to access admin pages
+            const adminPages = ['dashboard', 'employees', 'payroll', 'careers'];
+            if (appState.currentUser.role !== 'admin' && adminPages.includes(initialPage)) {
+                openPage('profile', false);
+                window.history.replaceState({ pageId: 'profile' }, '', '/profile/');
+            } else {
+                openPage(initialPage, false);
+            }
         } else {
-            openPage('profile');
+            if (appState.currentUser.role === 'admin') {
+                openPage('dashboard', false);
+                window.history.replaceState({ pageId: 'dashboard' }, '', '/dashboard/');
+            } else {
+                openPage('profile', false);
+                window.history.replaceState({ pageId: 'profile' }, '', '/profile/');
+            }
         }
     } else {
         document.getElementById('login-overlay-page').classList.add('active');
@@ -107,6 +135,25 @@ function setupEventListeners() {
             const pageId = item.getAttribute('data-page');
             openPage(pageId);
         });
+    });
+
+    // Browser back/forward button popstate handler
+    window.addEventListener('popstate', (e) => {
+        const initialPage = getPageIdFromPath();
+        if (initialPage && appState.currentUser) {
+            const adminPages = ['dashboard', 'employees', 'payroll', 'careers'];
+            if (appState.currentUser.role !== 'admin' && adminPages.includes(initialPage)) {
+                openPage('profile', false);
+            } else {
+                openPage(initialPage, false);
+            }
+        } else if (appState.currentUser) {
+            if (appState.currentUser.role === 'admin') {
+                openPage('dashboard', false);
+            } else {
+                openPage('profile', false);
+            }
+        }
     });
 
     // Redirect KPI Click to Careers tab
@@ -263,6 +310,7 @@ function handleLogout() {
     appState.activeClockUser = null;
     document.getElementById('login-overlay-page').classList.add('active');
     resetClockWidget();
+    window.history.pushState({}, '', '/');
     showToast('Logged out successfully.', 'info');
 }
 
@@ -370,8 +418,23 @@ function selectTheme(theme) {
     });
 }
 
-function openPage(pageId) {
+function openPage(pageId, pushState = true) {
     appState.activePage = pageId;
+    
+    const pagePaths = {
+        'dashboard': '/dashboard/',
+        'employees': '/employees/',
+        'profile': '/profile/',
+        'leave': '/leave-manager/',
+        'attendance': '/attendance/',
+        'payroll': '/payroll/',
+        'careers': '/careers/',
+        'settings': '/settings/'
+    };
+    
+    if (pushState && pagePaths[pageId]) {
+        window.history.pushState({ pageId: pageId }, '', pagePaths[pageId]);
+    }
     
     // Toggle active classes on sidebar
     document.querySelectorAll('.nav-item').forEach(item => {

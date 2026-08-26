@@ -7,6 +7,13 @@ urlpatterns = [
     
     # Frontend Page
     path('', views.index_view, name='index'),
+    path('dashboard/', views.index_view, name='dashboard'),
+    path('employees/', views.index_view, name='employees'),
+    path('attendance/', views.index_view, name='attendance'),
+    path('leave-manager/', views.index_view, name='leave-manager'),
+    path('payroll/', views.index_view, name='payroll'),
+    path('settings/', views.index_view, name='settings'),
+    path('careers/', views.index_view, name='careers'),
     
     # API Endpoints
     path('api/login/', views.login_api, name='api_login'),
