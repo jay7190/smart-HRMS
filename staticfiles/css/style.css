@@ -1543,6 +1543,24 @@ select option {
     grid-template-columns: 1fr;
 }
 
+.approval-console-card {
+    min-height: 450px;
+}
+
+.approval-console-card table.data-table {
+    font-size: 0.95rem;
+}
+
+.approval-console-card .data-table th,
+.approval-console-card .data-table td {
+    padding: 18px 20px;
+}
+
+.approval-console-card .status-badge {
+    padding: 6px 12px;
+    font-size: 0.78rem;
+}
+
 .apply-leave-card,
 .approval-console-card {
     min-width: 0;

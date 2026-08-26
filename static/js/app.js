@@ -1418,7 +1418,7 @@ async function loadLeaveManagement() {
                     <div style="font-weight:500;">${l.start_date} to ${l.end_date}</div>
                     <div style="font-size:0.72rem; color:var(--text-muted)">${calculateDaysBetween(l.start_date, l.end_date)} day(s)</div>
                 </td>
-                <td style="max-width:180px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${l.reason}">${l.reason}</td>
+                <td style="max-width:350px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${l.reason}">${l.reason}</td>
                 <td><span class="status-badge ${l.status.toLowerCase()}">${l.status}</span></td>
                 <td>${actions}</td>
             `;
