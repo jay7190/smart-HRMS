@@ -253,4 +253,49 @@ class HRMSModelAndAPITests(TestCase):
         leave.refresh_from_db()
         self.assertEqual(leave.status, 'Rejected')
 
+    def test_withdraw_pending_leave_request_success(self):
+        today = timezone.localdate()
+        leave = LeaveRequest.objects.create(
+            employee=self.emp,
+            leave_type='Paid Leave',
+            start_date=today,
+            end_date=today,
+            reason='Pending Leave to Withdraw',
+            status='Pending'
+        )
+        
+        response = self.client.delete(
+            f'/api/leave-requests/{leave.id}/action/'
+        )
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data['status'], 'success')
+        self.assertIn('withdrawn successfully', data['message'])
+        
+        # Verify request is deleted from database
+        self.assertFalse(LeaveRequest.objects.filter(id=leave.id).exists())
+
+    def test_withdraw_approved_leave_request_fails(self):
+        today = timezone.localdate()
+        leave = LeaveRequest.objects.create(
+            employee=self.emp,
+            leave_type='Paid Leave',
+            start_date=today,
+            end_date=today,
+            reason='Approved Leave',
+            status='Approved'
+        )
+        
+        response = self.client.delete(
+            f'/api/leave-requests/{leave.id}/action/'
+        )
+        self.assertEqual(response.status_code, 400)
+        data = response.json()
+        self.assertEqual(data['status'], 'error')
+        self.assertIn('Only pending leave requests can be withdrawn', data['message'])
+        
+        # Verify request still exists in database
+        self.assertTrue(LeaveRequest.objects.filter(id=leave.id).exists())
+
+
 

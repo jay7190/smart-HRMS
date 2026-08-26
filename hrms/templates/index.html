@@ -455,46 +455,59 @@
 
                     <!-- Leave Split Screen -->
                     <div class="leave-body-layout">
-                        <!-- Apply Form -->
-                        <div class="dashboard-card apply-leave-card">
-                            <div class="card-header">
-                                <h3>Apply For Leave</h3>
+                        <!-- Top Row (Form and Pending Leaves side-by-side) -->
+                        <div class="leave-top-row">
+                            <!-- Apply Form -->
+                            <div class="dashboard-card apply-leave-card">
+                                <div class="card-header">
+                                    <h3>Apply For Leave</h3>
+                                </div>
+                                <div class="card-body">
+                                    <form id="leave-application-form">
+                                        <div class="form-group">
+                                            <label for="leave-emp-select">Employee Requesting:</label>
+                                            <select id="leave-emp-select" class="form-control" required>
+                                                <option value="">-- Choose Employee --</option>
+                                            </select>
+                                        </div>
+                                        <div class="form-group">
+                                            <label for="leave-type-select">Leave Type:</label>
+                                            <select id="leave-type-select" class="form-control" required>
+                                                <option value="Paid Leave">Paid Leave (Annual)</option>
+                                                <option value="Sick Leave">Sick Leave</option>
+                                                <option value="Parental Leave">Parental Leave</option>
+                                                <option value="Unpaid Leave">Unpaid Leave</option>
+                                            </select>
+                                        </div>
+                                        <div class="form-row">
+                                            <div class="form-group col">
+                                                <label for="leave-start-date">Start Date:</label>
+                                                <input type="date" id="leave-start-date" class="form-control" required>
+                                            </div>
+                                            <div class="form-group col">
+                                                <label for="leave-end-date">End Date:</label>
+                                                <input type="date" id="leave-end-date" class="form-control" required>
+                                            </div>
+                                        </div>
+                                        <div class="form-group">
+                                            <label for="leave-reason">Reason/Description:</label>
+                                            <textarea id="leave-reason" class="form-control" rows="4" placeholder="Brief explanation of your leave request..." required></textarea>
+                                        </div>
+                                        <button type="submit" class="btn btn-primary btn-full-width">
+                                            <i data-lucide="send"></i> Submit Request
+                                        </button>
+                                    </form>
+                                </div>
                             </div>
-                            <div class="card-body">
-                                <form id="leave-application-form">
-                                    <div class="form-group">
-                                        <label for="leave-emp-select">Employee Requesting:</label>
-                                        <select id="leave-emp-select" class="form-control" required>
-                                            <option value="">-- Choose Employee --</option>
-                                        </select>
-                                    </div>
-                                    <div class="form-group">
-                                        <label for="leave-type-select">Leave Type:</label>
-                                        <select id="leave-type-select" class="form-control" required>
-                                            <option value="Paid Leave">Paid Leave (Annual)</option>
-                                            <option value="Sick Leave">Sick Leave</option>
-                                            <option value="Parental Leave">Parental Leave</option>
-                                            <option value="Unpaid Leave">Unpaid Leave</option>
-                                        </select>
-                                    </div>
-                                    <div class="form-row">
-                                        <div class="form-group col">
-                                            <label for="leave-start-date">Start Date:</label>
-                                            <input type="date" id="leave-start-date" class="form-control" required>
-                                        </div>
-                                        <div class="form-group col">
-                                            <label for="leave-end-date">End Date:</label>
-                                            <input type="date" id="leave-end-date" class="form-control" required>
-                                        </div>
-                                    </div>
-                                    <div class="form-group">
-                                        <label for="leave-reason">Reason/Description:</label>
-                                        <textarea id="leave-reason" class="form-control" rows="4" placeholder="Brief explanation of your leave request..." required></textarea>
-                                    </div>
-                                    <button type="submit" class="btn btn-primary btn-full-width">
-                                        <i data-lucide="send"></i> Submit Request
-                                    </button>
-                                </form>
+
+                            <!-- Pending Leaves Card -->
+                            <div class="dashboard-card pending-leaves-card hidden">
+                                <div class="card-header">
+                                    <h3>Pending Applications</h3>
+                                </div>
+                                <div class="card-body" id="pending-leaves-list" style="max-height: 350px; overflow-y: auto; padding-right: 4px;">
+                                    <!-- Injected by JavaScript -->
+                                </div>
                             </div>
                         </div>
 
@@ -503,22 +516,8 @@
                             <div class="card-header">
                                 <h3>Request History & Approvals</h3>
                             </div>
-                            <div class="card-body scroll-table-container">
-                                <table class="data-table">
-                                    <thead>
-                                        <tr>
-                                            <th>Employee</th>
-                                            <th>Type</th>
-                                            <th>Duration</th>
-                                            <th>Reason</th>
-                                            <th>Status</th>
-                                            <th>Admin Actions</th>
-                                        </tr>
-                                    </thead>
-                                    <tbody id="leave-history-table-body">
-                                        <!-- Injected by JavaScript -->
-                                    </tbody>
-                                </table>
+                            <div class="card-body" id="leave-history-container" style="max-height: 600px; overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 16px;">
+                                <!-- Injected by JavaScript -->
                             </div>
                         </div>
                     </div>

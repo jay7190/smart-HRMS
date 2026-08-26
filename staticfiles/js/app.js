@@ -1294,18 +1294,14 @@ async function loadLeaveManagement() {
         if (leaveEmpSel) leaveEmpSel.disabled = false;
     }
 
+    const topRow = document.querySelector('.leave-top-row');
     const applyLeaveCard = document.querySelector('.apply-leave-card');
-    const leaveBodyLayout = document.querySelector('.leave-body-layout');
-    if (applyLeaveCard && leaveBodyLayout) {
-        if (appState.currentUser && appState.currentUser.role === 'admin') {
-            applyLeaveCard.classList.add('hidden');
-            leaveBodyLayout.classList.add('admin-view');
-            leaveBodyLayout.style.gridTemplateColumns = '1fr';
-        } else {
-            applyLeaveCard.classList.remove('hidden');
-            leaveBodyLayout.classList.remove('admin-view');
-            leaveBodyLayout.style.gridTemplateColumns = '';
-        }
+    if (appState.currentUser && appState.currentUser.role === 'admin') {
+        if (applyLeaveCard) applyLeaveCard.classList.add('hidden');
+        if (topRow) topRow.classList.add('hidden');
+    } else {
+        if (applyLeaveCard) applyLeaveCard.classList.remove('hidden');
+        if (topRow) topRow.classList.remove('hidden');
     }
 
     // Update dynamic leave balance cards for logged-in employees and HR Admin
@@ -1388,11 +1384,49 @@ async function loadLeaveManagement() {
         const response = await fetch(url);
         const data = await response.json();
         
-        const tbody = document.getElementById('leave-history-table-body');
-        tbody.innerHTML = '';
+        const container = document.getElementById('leave-history-container');
+        container.innerHTML = '';
+        
+        // Render Pending Leaves Box for Employees
+        const pendingLeavesCard = document.querySelector('.pending-leaves-card');
+        const pendingList = document.getElementById('pending-leaves-list');
+        if (appState.currentUser && appState.currentUser.role === 'employee' && pendingList) {
+            if (pendingLeavesCard) pendingLeavesCard.classList.remove('hidden');
+            const pendingData = data.filter(l => l.status === 'Pending');
+            pendingList.innerHTML = '';
+            
+            if (pendingData.length === 0) {
+                pendingList.innerHTML = '<div style="color:var(--text-muted); font-size:0.85rem; text-align:center; padding:10px 0;">No pending requests.</div>';
+            } else {
+                pendingData.forEach(l => {
+                    const item = document.createElement('div');
+                    item.className = 'pending-leave-item';
+                    item.style.border = '1px solid var(--border-color)';
+                    item.style.borderRadius = '8px';
+                    item.style.padding = '12px';
+                    item.style.marginBottom = '12px';
+                    item.style.background = 'rgba(255,255,255,0.01)';
+                    item.innerHTML = `
+                        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+                            <strong style="color:var(--primary-color);">${l.leave_type}</strong>
+                            <span class="status-badge pending" style="padding: 2px 8px; font-size: 0.65rem;">Pending</span>
+                        </div>
+                        <div style="font-size:0.8rem; font-weight:500; margin-bottom:4px;">${l.start_date} to ${l.end_date}</div>
+                        <div style="font-size:0.75rem; color:var(--text-muted); margin-bottom:8px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${l.reason}">${calculateDaysBetween(l.start_date, l.end_date)} day(s) - "${l.reason}"</div>
+                        <button class="btn btn-danger btn-small btn-full-width" onclick="withdrawLeaveRequest(${l.id})" style="padding:4px 8px; font-size:0.72rem; display:flex; align-items:center; justify-content:center; gap:4px;">
+                            <i data-lucide="trash-2"></i> Withdraw Request
+                        </button>
+                    `;
+                    pendingList.appendChild(item);
+                });
+            }
+        } else {
+            if (pendingLeavesCard) pendingLeavesCard.classList.add('hidden');
+        }
         
         if (data.length === 0) {
-            tbody.innerHTML = '<tr><td colspan="6" style="text-align:center; color:var(--text-muted)">No leave applications submitted yet.</td></tr>';
+            container.innerHTML = '<div style="text-align:center; color:var(--text-muted); padding:40px 0; font-size:0.95rem;">No leave applications submitted yet.</div>';
+            lucide.createIcons();
             return;
         }
         
@@ -1401,38 +1435,60 @@ async function loadLeaveManagement() {
             if (appState.currentUser && appState.currentUser.role === 'admin') {
                 if (l.status === 'Pending') {
                     actions = `
-                        <div style="display:flex; gap:6px;">
-                            <button class="btn btn-primary btn-small" onclick="handleLeaveAction(${l.id}, 'Approved')" style="padding:4px 8px; font-size:0.72rem;">Approve</button>
-                            <button class="btn btn-danger btn-small" onclick="handleLeaveAction(${l.id}, 'Rejected')" style="padding:4px 8px; font-size:0.72rem;">Reject</button>
-                        </div>
+                        <button class="btn btn-primary btn-small" onclick="handleLeaveAction(${l.id}, 'Approved')" style="padding:6px 12px; font-size:0.8rem;">Approve</button>
+                        <button class="btn btn-danger btn-small" onclick="handleLeaveAction(${l.id}, 'Rejected')" style="padding:6px 12px; font-size:0.8rem;">Reject</button>
                     `;
                 } else if (l.status === 'Approved') {
                     actions = `
-                        <button class="btn btn-danger btn-small" onclick="handleLeaveAction(${l.id}, 'Rejected')" style="padding:4px 8px; font-size:0.72rem;">Revoke</button>
+                        <button class="btn btn-danger btn-small" onclick="handleLeaveAction(${l.id}, 'Rejected')" style="padding:6px 12px; font-size:0.8rem;">Revoke</button>
                     `;
-                } else {
-                    actions = `<span style="font-size:0.78rem; color:var(--text-muted)">Archived</span>`;
                 }
-            } else {
-                actions = `<span style="font-size:0.78rem; color:var(--text-muted)">--</span>`;
             }
             
-            const tr = document.createElement('tr');
-            tr.innerHTML = `
-                <td>
-                    <div style="font-weight:600;">${l.employee_name}</div>
-                    <div style="font-size:0.72rem; color:var(--text-muted)">${l.employee_code}</div>
-                </td>
-                <td><strong>${l.leave_type}</strong></td>
-                <td>
-                    <div style="font-weight:500;">${l.start_date} to ${l.end_date}</div>
-                    <div style="font-size:0.72rem; color:var(--text-muted)">${calculateDaysBetween(l.start_date, l.end_date)} day(s)</div>
-                </td>
-                <td style="max-width:350px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${l.reason}">${l.reason}</td>
-                <td><span class="status-badge ${l.status.toLowerCase()}">${l.status}</span></td>
-                <td>${actions}</td>
+            const item = document.createElement('div');
+            item.className = 'history-leave-item';
+            item.style.border = '1px solid var(--border-color)';
+            item.style.borderRadius = '12px';
+            item.style.padding = '20px';
+            item.style.background = 'rgba(255,255,255,0.015)';
+            item.style.boxShadow = '0 4px 12px rgba(0,0,0,0.05)';
+            item.style.display = 'flex';
+            item.style.flexDirection = 'column';
+            item.style.gap = '12px';
+            
+            const actionsHtml = actions ? `<div style="display:flex; gap:8px;">${actions}</div>` : '';
+            
+            item.innerHTML = `
+                <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap: wrap; gap: 8px;">
+                    <div>
+                        <div style="font-weight:700; font-size:1.05rem; color:var(--text-color);">${l.employee_name}</div>
+                        <div style="font-size:0.8rem; color:var(--text-muted); font-weight:500;">ID: ${l.employee_code}</div>
+                    </div>
+                    <span class="status-badge ${l.status.toLowerCase()}" style="padding: 6px 14px; border-radius: 20px; font-weight:600; font-size:0.75rem;">${l.status}</span>
+                </div>
+                
+                <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 16px; border-top: 1px solid var(--border-color); border-bottom: 1px solid var(--border-color); padding: 12px 0;">
+                    <div>
+                        <div style="font-size:0.75rem; color:var(--text-muted); text-transform:uppercase; font-weight:600; margin-bottom:4px;">Leave Type</div>
+                        <strong style="color:var(--primary-color); font-size:0.95rem;">${l.leave_type}</strong>
+                    </div>
+                    <div>
+                        <div style="font-size:0.75rem; color:var(--text-muted); text-transform:uppercase; font-weight:600; margin-bottom:4px;">Duration</div>
+                        <div style="font-weight:600; font-size:0.95rem;">${l.start_date} to ${l.end_date}</div>
+                        <div style="font-size:0.8rem; color:var(--text-muted); font-weight:500;">${calculateDaysBetween(l.start_date, l.end_date)} Day(s)</div>
+                    </div>
+                    <div style="grid-column: 1 / -1;">
+                        <div style="font-size:0.75rem; color:var(--text-muted); text-transform:uppercase; font-weight:600; margin-bottom:4px;">Reason / Description</div>
+                        <div style="font-size:0.9rem; color:var(--text-color); font-weight:400; font-style: italic;">"${l.reason}"</div>
+                    </div>
+                </div>
+                
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap: wrap; gap: 8px;">
+                    <div style="font-size:0.75rem; color:var(--text-muted);">Applied on: <strong>${l.applied_on}</strong></div>
+                    ${actionsHtml}
+                </div>
             `;
-            tbody.appendChild(tr);
+            container.appendChild(item);
         });
         lucide.createIcons();
     } catch (e) {
@@ -1519,6 +1575,27 @@ async function handleLeaveAction(reqId, status) {
             await loadLeaveManagement();
             await refreshDashboard();
             await fetchEmployees(); // reload status
+        }
+    } catch (e) {
+        showToast('Action failed.', 'danger');
+    }
+}
+
+async function withdrawLeaveRequest(reqId) {
+    if (!confirm('Are you sure you want to withdraw this leave request?')) return;
+    try {
+        const response = await fetch(`/api/leave-requests/${reqId}/action/`, {
+            method: 'DELETE',
+            headers: { 'Content-Type': 'application/json' }
+        });
+        
+        if (response.ok) {
+            showToast('Leave request withdrawn successfully.', 'success');
+            await loadLeaveManagement();
+            await refreshDashboard();
+        } else {
+            const data = await response.json();
+            showToast(data.message || 'Withdrawal failed.', 'danger');
         }
     } catch (e) {
         showToast('Action failed.', 'danger');

@@ -1533,14 +1533,17 @@ select option {
 .progress-fill.parental { background: linear-gradient(90deg, var(--warning-color), #fbbf24); }
 
 .leave-body-layout {
-    display: grid;
-    grid-template-columns: 360px 1fr;
+    display: flex;
+    flex-direction: column;
     gap: 24px;
-    align-items: start;
+    width: 100%;
 }
 
-.leave-body-layout.admin-view {
-    grid-template-columns: 1fr;
+.leave-top-row {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+    gap: 24px;
+    width: 100%;
 }
 
 .approval-console-card {

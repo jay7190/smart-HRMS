@@ -603,6 +603,18 @@ def leave_action_api(request, req_id):
             return JsonResponse({'status': 'success', 'message': f'Leave request {status.lower()}'})
         except Exception as e:
             return JsonResponse({'status': 'error', 'message': str(e)}, status=400)
+            
+    elif request.method == 'DELETE':
+        try:
+            req = LeaveRequest.objects.get(id=req_id)
+            if req.status != 'Pending':
+                return JsonResponse({'status': 'error', 'message': 'Only pending leave requests can be withdrawn.'}, status=400)
+            req.delete()
+            return JsonResponse({'status': 'success', 'message': 'Leave request withdrawn successfully.'})
+        except LeaveRequest.DoesNotExist:
+            return JsonResponse({'status': 'error', 'message': 'Leave request not found.'}, status=404)
+        except Exception as e:
+            return JsonResponse({'status': 'error', 'message': str(e)}, status=400)
 
 @csrf_exempt
 def attendance_list_api(request):
