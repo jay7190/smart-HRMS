@@ -575,14 +575,30 @@ def leave_action_api(request, req_id):
                 return JsonResponse({'status': 'error', 'message': 'Invalid status'}, status=400)
                 
             req = LeaveRequest.objects.get(id=req_id)
+            old_status = req.status
             req.status = status
             req.save()
             
-            # If approved, update employee status to 'On Leave' if active today
             today = timezone.localdate()
+            # If approved, update employee status to 'On Leave' if active today
             if status == 'Approved' and req.start_date <= today <= req.end_date:
                 req.employee.status = 'On Leave'
                 req.employee.save()
+                
+            # If changed from Approved to Rejected (revoked), restore employee status to Active
+            elif old_status == 'Approved' and status == 'Rejected':
+                if req.employee.status == 'On Leave':
+                    # Check if employee has any other active approved leaves today
+                    other_active_leave = LeaveRequest.objects.filter(
+                        employee=req.employee,
+                        status='Approved',
+                        start_date__lte=today,
+                        end_date__gte=today
+                    ).exclude(id=req.id).exists()
+                    
+                    if not other_active_leave:
+                        req.employee.status = 'Active'
+                        req.employee.save()
                 
             return JsonResponse({'status': 'success', 'message': f'Leave request {status.lower()}'})
         except Exception as e:
@@ -619,6 +635,16 @@ def attendance_clock_api(request):
             action = data.get('action') # 'clock_in' or 'clock_out'
             today = timezone.localdate()
             now_time = timezone.localtime().time()
+            
+            # Check if employee is on leave today
+            has_approved_leave = LeaveRequest.objects.filter(
+                employee=emp,
+                status='Approved',
+                start_date__lte=today,
+                end_date__gte=today
+            ).exists()
+            if emp.status == 'On Leave' or has_approved_leave:
+                return JsonResponse({'status': 'error', 'message': 'Cannot clock in/out while on leave.'}, status=400)
             
             if action == 'clock_in':
                 # Check if already clocked in today

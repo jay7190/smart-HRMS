@@ -1398,15 +1398,23 @@ async function loadLeaveManagement() {
         
         data.forEach(l => {
             let actions = '';
-            if (l.status === 'Pending') {
-                actions = `
-                    <div style="display:flex; gap:6px;">
-                        <button class="btn btn-primary btn-small" onclick="handleLeaveAction(${l.id}, 'Approved')" style="padding:4px 8px; font-size:0.72rem;">Approve</button>
-                        <button class="btn btn-danger btn-small" onclick="handleLeaveAction(${l.id}, 'Rejected')" style="padding:4px 8px; font-size:0.72rem;">Reject</button>
-                    </div>
-                `;
+            if (appState.currentUser && appState.currentUser.role === 'admin') {
+                if (l.status === 'Pending') {
+                    actions = `
+                        <div style="display:flex; gap:6px;">
+                            <button class="btn btn-primary btn-small" onclick="handleLeaveAction(${l.id}, 'Approved')" style="padding:4px 8px; font-size:0.72rem;">Approve</button>
+                            <button class="btn btn-danger btn-small" onclick="handleLeaveAction(${l.id}, 'Rejected')" style="padding:4px 8px; font-size:0.72rem;">Reject</button>
+                        </div>
+                    `;
+                } else if (l.status === 'Approved') {
+                    actions = `
+                        <button class="btn btn-danger btn-small" onclick="handleLeaveAction(${l.id}, 'Rejected')" style="padding:4px 8px; font-size:0.72rem;">Revoke</button>
+                    `;
+                } else {
+                    actions = `<span style="font-size:0.78rem; color:var(--text-muted)">Archived</span>`;
+                }
             } else {
-                actions = `<span style="font-size:0.78rem; color:var(--text-muted)">Archived</span>`;
+                actions = `<span style="font-size:0.78rem; color:var(--text-muted)">--</span>`;
             }
             
             const tr = document.createElement('tr');

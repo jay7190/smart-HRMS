@@ -208,3 +208,49 @@ class HRMSModelAndAPITests(TestCase):
         self.assertEqual(data['status'], 'error')
         self.assertIn('Invalid date format', data['message'])
 
+    def test_clock_in_while_on_leave_fails(self):
+        self.emp.status = 'On Leave'
+        self.emp.save()
+        
+        response = self.client.post(
+            '/api/attendance/clock/',
+            data=json.dumps({
+                'employee_id': self.emp.id,
+                'action': 'clock_in'
+            }),
+            content_type='application/json'
+        )
+        self.assertEqual(response.status_code, 400)
+        data = response.json()
+        self.assertEqual(data['status'], 'error')
+        self.assertIn('Cannot clock in/out while on leave.', data['message'])
+
+    def test_revoke_approved_leave_restores_active_status(self):
+        today = timezone.localdate()
+        leave = LeaveRequest.objects.create(
+            employee=self.emp,
+            leave_type='Paid Leave',
+            start_date=today,
+            end_date=today,
+            reason='Sample Leave',
+            status='Approved'
+        )
+        self.emp.status = 'On Leave'
+        self.emp.save()
+        
+        response = self.client.post(
+            f'/api/leave-requests/{leave.id}/action/',
+            data=json.dumps({
+                'status': 'Rejected'
+            }),
+            content_type='application/json'
+        )
+        self.assertEqual(response.status_code, 200)
+        
+        self.emp.refresh_from_db()
+        self.assertEqual(self.emp.status, 'Active')
+        
+        leave.refresh_from_db()
+        self.assertEqual(leave.status, 'Rejected')
+
+
