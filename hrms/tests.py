@@ -40,7 +40,7 @@ class HRMSModelAndAPITests(TestCase):
     def test_login_api_admin(self):
         response = self.client.post(
             '/api/login/',
-            data=json.dumps({'email': 'admin@hrms.com', 'password': 'admin'}),
+            data=json.dumps({'email': 'admin@hrms.com', 'password': '1234'}),
             content_type='application/json'
         )
         self.assertEqual(response.status_code, 200)
@@ -139,7 +139,7 @@ class HRMSModelAndAPITests(TestCase):
     def test_change_password_api_admin(self):
         response = self.client.post(
             '/api/employees/0/change-password/',
-            data=json.dumps({'old_password': 'admin', 'new_password': 'newadminpass', 'is_admin': True}),
+            data=json.dumps({'old_password': '1234', 'new_password': 'newadminpass', 'is_admin': True}),
             content_type='application/json'
         )
         self.assertEqual(response.status_code, 200)
@@ -153,3 +153,58 @@ class HRMSModelAndAPITests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.emp.refresh_from_db()
         self.assertEqual(self.emp.password, 'newemppass')
+
+    def test_leave_request_past_date_fails(self):
+        today = timezone.localdate()
+        yesterday = today - timedelta(days=1)
+        response = self.client.post(
+            '/api/leave-requests/',
+            data=json.dumps({
+                'employee_id': self.emp.id,
+                'leave_type': 'Paid Leave',
+                'start_date': yesterday.strftime('%Y-%m-%d'),
+                'end_date': today.strftime('%Y-%m-%d'),
+                'reason': 'Yesterday Vacation'
+            }),
+            content_type='application/json'
+        )
+        self.assertEqual(response.status_code, 400)
+        data = response.json()
+        self.assertEqual(data['status'], 'error')
+        self.assertIn('Cannot submit leave request for past dates.', data['message'])
+
+    def test_leave_request_end_date_before_start_date_fails(self):
+        today = timezone.localdate()
+        response = self.client.post(
+            '/api/leave-requests/',
+            data=json.dumps({
+                'employee_id': self.emp.id,
+                'leave_type': 'Paid Leave',
+                'start_date': (today + timedelta(days=2)).strftime('%Y-%m-%d'),
+                'end_date': today.strftime('%Y-%m-%d'),
+                'reason': 'Invalid dates'
+            }),
+            content_type='application/json'
+        )
+        self.assertEqual(response.status_code, 400)
+        data = response.json()
+        self.assertEqual(data['status'], 'error')
+        self.assertIn('End date cannot be before start date.', data['message'])
+
+    def test_leave_request_invalid_date_format_fails(self):
+        response = self.client.post(
+            '/api/leave-requests/',
+            data=json.dumps({
+                'employee_id': self.emp.id,
+                'leave_type': 'Paid Leave',
+                'start_date': 'invalid-date',
+                'end_date': '2026-08-26',
+                'reason': 'Bad format'
+            }),
+            content_type='application/json'
+        )
+        self.assertEqual(response.status_code, 400)
+        data = response.json()
+        self.assertEqual(data['status'], 'error')
+        self.assertIn('Invalid date format', data['message'])
+

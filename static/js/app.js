@@ -1278,6 +1278,13 @@ async function loadLeaveManagement() {
     await fetchEmployees();
     populateEmployeeDropdowns();
     
+    // Set min date for leave request to today in local time
+    const todayStr = new Date().toLocaleDateString('en-CA'); // YYYY-MM-DD format
+    const leaveStartDate = document.getElementById('leave-start-date');
+    const leaveEndDate = document.getElementById('leave-end-date');
+    if (leaveStartDate) leaveStartDate.min = todayStr;
+    if (leaveEndDate) leaveEndDate.min = todayStr;
+    
     // Auto-select and lock leave applicant selector for employees
     const leaveEmpSel = document.getElementById('leave-emp-select');
     if (appState.currentUser && appState.currentUser.role === 'employee') {
@@ -1285,6 +1292,18 @@ async function loadLeaveManagement() {
         leaveEmpSel.disabled = true;
     } else {
         if (leaveEmpSel) leaveEmpSel.disabled = false;
+    }
+
+    const applyLeaveCard = document.querySelector('.apply-leave-card');
+    const leaveBodyLayout = document.querySelector('.leave-body-layout');
+    if (applyLeaveCard && leaveBodyLayout) {
+        if (appState.currentUser && appState.currentUser.role === 'admin') {
+            applyLeaveCard.classList.add('hidden');
+            leaveBodyLayout.classList.add('admin-view');
+        } else {
+            applyLeaveCard.classList.remove('hidden');
+            leaveBodyLayout.classList.remove('admin-view');
+        }
     }
 
     // Update dynamic leave balance cards for logged-in employees and HR Admin
@@ -1430,8 +1449,29 @@ async function submitLeaveForm(e) {
         reason: document.getElementById('leave-reason').value.trim()
     };
     
-    if (new Date(payload.start_date) > new Date(payload.end_date)) {
-        showToast('Start date cannot be after end date.', 'warning');
+    if (!payload.start_date || !payload.end_date) {
+        showToast('Start date and end date are required.', 'warning');
+        return;
+    }
+    
+    const today = new Date();
+    today.setHours(0,0,0,0);
+    
+    const startParts = payload.start_date.split('-');
+    const startDate = new Date(startParts[0], startParts[1] - 1, startParts[2]);
+    startDate.setHours(0,0,0,0);
+    
+    if (startDate < today) {
+        showToast('Cannot submit leave request for past dates.', 'warning');
+        return;
+    }
+    
+    const endParts = payload.end_date.split('-');
+    const endDate = new Date(endParts[0], endParts[1] - 1, endParts[2]);
+    endDate.setHours(0,0,0,0);
+    
+    if (endDate < startDate) {
+        showToast('End date cannot be before start date.', 'warning');
         return;
     }
     

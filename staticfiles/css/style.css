@@ -1539,6 +1539,10 @@ select option {
     align-items: start;
 }
 
+.leave-body-layout.admin-view {
+    grid-template-columns: 1fr;
+}
+
 .apply-leave-card,
 .approval-console-card {
     min-width: 0;

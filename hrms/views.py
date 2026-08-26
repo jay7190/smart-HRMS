@@ -51,7 +51,7 @@ def login_api(request):
             email = data.get('email', '').strip().lower()
             password = data.get('password', '').strip()
             
-            if email == 'admin@hrms.com' and password == 'admin':
+            if email == 'admin@hrms.com' and password == '1234':
                 return JsonResponse({
                     'status': 'success',
                     'role': 'admin',
@@ -535,11 +535,29 @@ def leave_list_api(request):
             data = json.loads(request.body)
             emp = Employee.objects.get(id=data['employee_id'])
             
+            start_date_str = data.get('start_date')
+            end_date_str = data.get('end_date')
+            if not start_date_str or not end_date_str:
+                return JsonResponse({'status': 'error', 'message': 'Start date and end date are required.'}, status=400)
+            
+            try:
+                start_date = datetime.strptime(start_date_str, '%Y-%m-%d').date()
+                end_date = datetime.strptime(end_date_str, '%Y-%m-%d').date()
+            except (ValueError, TypeError):
+                return JsonResponse({'status': 'error', 'message': 'Invalid date format. Use YYYY-MM-DD.'}, status=400)
+            
+            today = timezone.localdate()
+            if start_date < today:
+                return JsonResponse({'status': 'error', 'message': 'Cannot submit leave request for past dates.'}, status=400)
+            
+            if end_date < start_date:
+                return JsonResponse({'status': 'error', 'message': 'End date cannot be before start date.'}, status=400)
+            
             l = LeaveRequest.objects.create(
                 employee=emp,
                 leave_type=data.get('leave_type'),
-                start_date=data.get('start_date'),
-                end_date=data.get('end_date'),
+                start_date=start_date,
+                end_date=end_date,
                 reason=data.get('reason'),
                 status='Pending'
             )
@@ -801,7 +819,7 @@ def change_password_api(request, emp_id):
             
             if emp_id == 0 or str(emp_id) == '0':
                 # HR Admin password update
-                if old_password != 'admin':
+                if old_password != '1234':
                     return JsonResponse({'status': 'error', 'message': 'Current admin password does not match'}, status=400)
                 return JsonResponse({'status': 'success', 'message': 'Admin password changed successfully'})
                 
