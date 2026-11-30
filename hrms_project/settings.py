@@ -25,6 +25,11 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 SECRET_KEY = os.environ.get('SECRET_KEY', 'django-insecure-smart-hrms-secret-key-for-local-development')
 DEBUG = os.environ.get('DEBUG', 'True').lower() == 'true'
 ALLOWED_HOSTS = [h.strip() for h in os.environ.get('ALLOWED_HOSTS', '*').split(',') if h.strip()]
+CSRF_TRUSTED_ORIGINS = [
+    'https://*.vercel.app',
+    'http://127.0.0.1',
+    'http://localhost',
+]
 
 # Application definition
 INSTALLED_APPS = [
@@ -137,10 +142,26 @@ else:
             }
         }
     else:
+        sqlite_path = BASE_DIR / 'db.sqlite3'
+        if os.environ.get('VERCEL'):
+            # In Vercel serverless functions, the root filesystem is read-only.
+            # Copy db.sqlite3 to writable temp directory so SQLite has write/lock access.
+            import shutil
+            import tempfile
+            tmp_dir = Path(tempfile.gettempdir())
+            tmp_db = tmp_dir / 'db.sqlite3'
+            if not tmp_db.exists() and sqlite_path.exists():
+                try:
+                    shutil.copyfile(sqlite_path, tmp_db)
+                except Exception as e:
+                    print(f"Error copying db.sqlite3 to {tmp_db}: {e}", file=sys.stderr)
+            if tmp_db.exists():
+                sqlite_path = tmp_db
+
         DATABASES = {
             'default': {
                 'ENGINE': 'django.db.backends.sqlite3',
-                'NAME': BASE_DIR / 'db.sqlite3',
+                'NAME': sqlite_path,
             }
         }
 
