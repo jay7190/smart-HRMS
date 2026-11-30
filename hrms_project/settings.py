@@ -80,6 +80,9 @@ WSGI_APPLICATION = 'hrms_project.wsgi.application'
 
 # Database Configuration (MySQL XAMPP with SQLite Fallback)
 def setup_mysql_database(host='127.0.0.1', port=3306):
+    # When deploying on Vercel or cloud environments without local MySQL, skip probing localhost
+    if os.environ.get('VERCEL'):
+        return False
     try:
         # Check port connectivity quickly first
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -102,9 +105,9 @@ def setup_mysql_database(host='127.0.0.1', port=3306):
         conn.close()
         return True
     except Exception as e:
-        # We print to stdout during startup config loading
-        print(f"[Smart HRMS DB Status] MySQL is offline or refused connection. Error: {e}")
-        print("[Smart HRMS DB Status] Falling back to SQLite database...")
+        # Print to stderr during startup config loading so stdout is not corrupted for JSON parsers / Vercel CLI
+        print(f"[Smart HRMS DB Status] MySQL is offline or refused connection. Error: {e}", file=sys.stderr)
+        print("[Smart HRMS DB Status] Falling back to SQLite database...", file=sys.stderr)
         return False
 
 # Initialize database
