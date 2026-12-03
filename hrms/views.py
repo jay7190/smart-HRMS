@@ -1,15 +1,18 @@
+import hashlib
 import json
 import re
 from datetime import datetime, date, timedelta
 from zoneinfo import ZoneInfo
 
 from django.conf import settings
+from django.core import signing
 from django.core.mail import send_mail
 from django.db import IntegrityError
 from django.db.models import Q
 from django.http import JsonResponse
 from django.shortcuts import render
 from django.utils import timezone
+from django.views.decorators.cache import never_cache
 from django.views.decorators.csrf import csrf_exempt, ensure_csrf_cookie
 
 from .models import Attendance, AuditLog, Career, Department, Employee, LeaveRequest, Shift, SystemConfig
@@ -39,7 +42,60 @@ def parse_int(value, field_name):
         return None, JsonResponse({'status': 'error', 'message': f'Invalid {field_name}.'}, status=400)
 
 
+TAB_TOKEN_SALT = 'hrms-tab-session'
+TAB_TOKEN_MAX_AGE = 60 * 60 * 24
+
+
+def _password_fingerprint(raw_val):
+    return hashlib.sha256((raw_val or '').encode('utf-8')).hexdigest()[:12]
+
+
+def issue_tab_token(user_payload, pw_fingerprint):
+    payload = {**user_payload, 'pv': pw_fingerprint}
+    return signing.dumps(payload, salt=TAB_TOKEN_SALT)
+
+
+def verify_tab_token(token):
+    try:
+        data = signing.loads(token, salt=TAB_TOKEN_SALT, max_age=TAB_TOKEN_MAX_AGE)
+    except (signing.BadSignature, signing.SignatureExpired, TypeError):
+        return None
+
+    role = data.get('role')
+    if role == 'admin':
+        cfg = SystemConfig.get_solo()
+        if data.get('pv') != _password_fingerprint(cfg.admin_password):
+            return None
+        return {
+            'role': 'admin',
+            'id': 0,
+            'name': 'HR Admin',
+            'email': cfg.admin_email,
+        }
+
+    if role == 'employee':
+        emp = Employee.objects.filter(id=data.get('id')).first()
+        if not emp or emp.status == 'Remove Employee':
+            return None
+        if data.get('pv') != _password_fingerprint(emp.password):
+            return None
+        return {
+            'role': 'employee',
+            'id': emp.id,
+            'name': f"{emp.first_name} {emp.last_name}",
+            'email': emp.email,
+            'code': emp.employee_id,
+        }
+
+    return None
+
+
 def get_session_user(request):
+    tab_token = (request.headers.get('X-HRMS-Token') or '').strip()
+    if tab_token:
+        return verify_tab_token(tab_token)
+    if request.headers.get('X-Tab-Auth') == '1':
+        return None
     return request.session.get('hrms_user')
 
 
@@ -132,6 +188,7 @@ def serialize_employee(emp):
     }
 
 
+@never_cache
 @ensure_csrf_cookie
 def index_view(request):
     return render(request, 'index.html')
@@ -150,18 +207,21 @@ def login_api(request):
     if not email or not password:
         return JsonResponse({'status': 'error', 'message': 'Email and password are required.'}, status=400)
 
+    is_tab_auth = request.headers.get('X-Tab-Auth') == '1'
     cfg = SystemConfig.get_solo()
     if email == cfg.admin_email.lower() and cfg.check_admin_password(password):
-        request.session.cycle_key()
         user_payload = {
             'role': 'admin',
             'id': 0,
             'name': 'HR Admin',
             'email': cfg.admin_email,
         }
-        request.session['hrms_user'] = user_payload
+        if not is_tab_auth:
+            request.session.cycle_key()
+            request.session['hrms_user'] = user_payload
+        token = issue_tab_token(user_payload, _password_fingerprint(cfg.admin_password))
         record_audit_log(request, 'LOGIN', 'Auth', target=cfg.admin_email, details='Admin logged into portal.', actor=user_payload)
-        return JsonResponse({'status': 'success', **user_payload})
+        return JsonResponse({'status': 'success', 'token': token, **user_payload})
 
     emp = Employee.objects.filter(email__iexact=email).first()
     if emp and emp.check_password(password):
@@ -176,7 +236,6 @@ def login_api(request):
                 actor={'name': f'{emp.first_name} {emp.last_name}', 'code': emp.employee_id, 'role': 'employee', 'email': emp.email},
             )
             return JsonResponse({'status': 'error', 'message': 'This account has been deactivated.'}, status=403)
-        request.session.cycle_key()
         user_payload = {
             'role': 'employee',
             'id': emp.id,
@@ -184,9 +243,12 @@ def login_api(request):
             'email': emp.email,
             'code': emp.employee_id,
         }
-        request.session['hrms_user'] = user_payload
+        if not is_tab_auth:
+            request.session.cycle_key()
+            request.session['hrms_user'] = user_payload
+        token = issue_tab_token(user_payload, _password_fingerprint(emp.password))
         record_audit_log(request, 'LOGIN', 'Auth', target=emp.email, details='Employee logged into portal.', actor=user_payload)
-        return JsonResponse({'status': 'success', **user_payload})
+        return JsonResponse({'status': 'success', 'token': token, **user_payload})
 
     record_audit_log(
         request,
@@ -206,7 +268,8 @@ def logout_api(request):
     user = get_session_user(request)
     if user:
         record_audit_log(request, 'LOGOUT', 'Auth', target=user.get('email', ''), details='User logged out of portal.', actor=user)
-    request.session.flush()
+    if request.headers.get('X-Tab-Auth') != '1':
+        request.session.flush()
     return JsonResponse({'status': 'success', 'message': 'Logged out successfully.'})
 
 
@@ -219,7 +282,8 @@ def me_api(request):
     if user.get('role') == 'employee':
         emp = Employee.objects.filter(id=user.get('id')).first()
         if not emp or emp.status == 'Remove Employee':
-            request.session.flush()
+            if request.headers.get('X-Tab-Auth') != '1':
+                request.session.flush()
             return JsonResponse({'status': 'error', 'message': 'Session invalid.'}, status=401)
         user = {
             'role': 'employee',
@@ -228,7 +292,8 @@ def me_api(request):
             'email': emp.email,
             'code': emp.employee_id,
         }
-        request.session['hrms_user'] = user
+        if request.headers.get('X-Tab-Auth') != '1':
+            request.session['hrms_user'] = user
     return JsonResponse({'status': 'success', **user})
 
 
@@ -1366,8 +1431,9 @@ def change_password_api(request, emp_id):
             return JsonResponse({'status': 'error', 'message': 'Current admin password does not match'}, status=400)
         cfg.set_admin_password(new_password)
         cfg.save()
+        new_token = issue_tab_token(user, _password_fingerprint(cfg.admin_password))
         record_audit_log(request, 'CHANGE_PASSWORD', 'Settings', target=cfg.admin_email, details='Admin updated portal password.')
-        return JsonResponse({'status': 'success', 'message': 'Admin password changed successfully'})
+        return JsonResponse({'status': 'success', 'message': 'Admin password changed successfully', 'token': new_token})
 
     if not is_session_admin and user.get('id') != emp_id:
         return JsonResponse({'status': 'error', 'message': 'Permission denied.'}, status=403)
@@ -1384,8 +1450,11 @@ def change_password_api(request, emp_id):
 
     emp.set_password(new_password)
     emp.save()
+    payload = {'status': 'success', 'message': 'Password changed successfully'}
+    if not is_session_admin and user.get('id') == emp.id:
+        payload['token'] = issue_tab_token(user, _password_fingerprint(emp.password))
     record_audit_log(request, 'CHANGE_PASSWORD', 'Settings', target=f"{emp.first_name} {emp.last_name} ({emp.employee_id})", details='Portal password updated.')
-    return JsonResponse({'status': 'success', 'message': 'Password changed successfully'})
+    return JsonResponse(payload)
 
 
 def shifts_list_api(request):

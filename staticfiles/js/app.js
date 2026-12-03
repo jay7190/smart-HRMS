@@ -34,10 +34,31 @@ function getCsrfToken() {
     return meta ? meta.getAttribute('content') : '';
 }
 
-// Wrapper for API calls with CSRF token & session expiry handling
+// Per-tab session storage helpers (keeps Admin & Employee tabs isolated in same browser)
+function getTabAuthToken() {
+    return sessionStorage.getItem('hrms_auth_token') || '';
+}
+
+function setTabSession(user, token) {
+    if (token) sessionStorage.setItem('hrms_auth_token', token);
+    if (user) sessionStorage.setItem('currentUser', JSON.stringify(user));
+}
+
+function clearTabSession() {
+    sessionStorage.removeItem('hrms_auth_token');
+    sessionStorage.removeItem('currentUser');
+    localStorage.removeItem('currentUser');
+}
+
+// Wrapper for API calls with CSRF token, per-tab auth token, & session expiry handling
 async function apiFetch(url, options = {}) {
     const method = (options.method || 'GET').toUpperCase();
     const headers = new Headers(options.headers || {});
+    headers.set('X-Tab-Auth', '1');
+    const token = getTabAuthToken();
+    if (token) {
+        headers.set('X-HRMS-Token', token);
+    }
     if (!['GET', 'HEAD', 'OPTIONS', 'TRACE'].includes(method)) {
         const csrfToken = getCsrfToken();
         if (csrfToken) headers.set('X-CSRFToken', csrfToken);
@@ -48,7 +69,7 @@ async function apiFetch(url, options = {}) {
         headers
     });
     if (response.status === 401 && appState.currentUser) {
-        localStorage.removeItem('currentUser');
+        clearTabSession();
         appState.currentUser = null;
         appState.activeClockUser = null;
         document.getElementById('login-overlay-page').classList.add('active');
@@ -173,12 +194,20 @@ async function fetchMyEmployeeRecord() {
     }
 }
 
-// Check server-verified session
+// Check server-verified per-tab session
 async function checkSession() {
+    localStorage.removeItem('currentUser');
+    if (!getTabAuthToken()) {
+        clearTabSession();
+        appState.currentUser = null;
+        document.getElementById('login-overlay-page').classList.add('active');
+        return;
+    }
+
     try {
-        const res = await fetch('/api/me/', { credentials: 'same-origin' });
+        const res = await apiFetch('/api/me/');
         if (!res.ok) {
-            localStorage.removeItem('currentUser');
+            clearTabSession();
             appState.currentUser = null;
             document.getElementById('login-overlay-page').classList.add('active');
             return;
@@ -186,7 +215,7 @@ async function checkSession() {
 
         const user = await res.json();
         appState.currentUser = user;
-        localStorage.setItem('currentUser', JSON.stringify(user));
+        sessionStorage.setItem('currentUser', JSON.stringify(user));
         document.getElementById('login-overlay-page').classList.remove('active');
 
         await loadAuthenticatedBootstrapData();
@@ -408,8 +437,9 @@ async function handleLogin(e) {
         const data = await response.json();
 
         if (response.ok) {
-            localStorage.setItem('currentUser', JSON.stringify(data));
-            appState.currentUser = data;
+            const { token, status: _st, ...userObj } = data;
+            setTabSession(userObj, token);
+            appState.currentUser = userObj;
             appState.notificationsRead = false;
             appState.lastNotifSignature = '';
             document.getElementById('login-form').reset();
@@ -417,9 +447,9 @@ async function handleLogin(e) {
 
             await loadAuthenticatedBootstrapData();
             applyUserRoleUI();
-            showToast(`Logged in successfully as ${data.name}!`, 'success');
+            showToast(`Logged in successfully as ${userObj.name}!`, 'success');
 
-            if (data.role === 'admin') {
+            if (userObj.role === 'admin') {
                 openPage('dashboard');
             } else {
                 openPage('profile');
@@ -440,7 +470,7 @@ async function handleLogout() {
     } catch (e) {
         console.error('Logout request error:', e);
     }
-    localStorage.removeItem('currentUser');
+    clearTabSession();
     appState.currentUser = null;
     appState.activeClockUser = null;
     appState.employees = [];
@@ -2466,6 +2496,9 @@ async function submitChangePasswordForm(e) {
         const data = await response.json();
 
         if (response.ok) {
+            if (data.token) {
+                setTabSession(appState.currentUser, data.token);
+            }
             showToast('Password changed successfully!', 'success');
             closeChangePasswordModal();
         } else {

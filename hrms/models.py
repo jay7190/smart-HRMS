@@ -1,4 +1,5 @@
 from datetime import time
+import os
 from django.contrib.auth.hashers import check_password as django_check_password, identify_hasher, make_password
 from django.db import models
 
@@ -84,10 +85,12 @@ class Employee(models.Model):
             identify_hasher(self.password)
             return django_check_password(raw_password, self.password)
         except ValueError:
-            # Support legacy plaintext records and upgrade to hashed password transparently
+            # Support legacy plaintext records and upgrade to hashed password when DB is persistent
             if raw_password == self.password:
-                self.password = make_password(raw_password)
-                self.save(update_fields=['password'])
+                is_ephemeral_vercel = bool(os.environ.get('VERCEL') and not os.environ.get('DATABASE_URL'))
+                if not is_ephemeral_vercel:
+                    self.password = make_password(raw_password)
+                    self.save(update_fields=['password'])
                 return True
             return False
 

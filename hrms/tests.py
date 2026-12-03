@@ -523,3 +523,59 @@ class HRMSModelAndAPITests(TestCase):
 
         # Unsupported method returns 405
         self.assertEqual(self.client.post('/api/audit-logs/').status_code, 405)
+
+    def test_simultaneous_multi_tab_admin_and_employee_sessions(self):
+        # Simulate two tabs in the SAME browser (same Client cookie jar) using X-Tab-Auth + X-HRMS-Token
+        admin_login = self.client.post(
+            '/api/login/',
+            data=json.dumps({'email': 'admin@hrms.com', 'password': '1234'}),
+            content_type='application/json',
+            HTTP_X_TAB_AUTH='1',
+        )
+        self.assertEqual(admin_login.status_code, 200)
+        admin_token = admin_login.json()['token']
+
+        # Brand new Tab 2 with no token yet must NOT inherit Tab 1's session
+        tab2_no_token = self.client.get('/api/me/', HTTP_X_TAB_AUTH='1')
+        self.assertEqual(tab2_no_token.status_code, 401)
+
+        # Tab 2 logs in as Employee in the same browser
+        emp_login = self.client.post(
+            '/api/login/',
+            data=json.dumps({'email': 'tony@stark.com', 'password': 'password123'}),
+            content_type='application/json',
+            HTTP_X_TAB_AUTH='1',
+        )
+        self.assertEqual(emp_login.status_code, 200)
+        emp_token = emp_login.json()['token']
+
+        # Both tabs work simultaneously with their own roles
+        tab1_me = self.client.get('/api/me/', HTTP_X_TAB_AUTH='1', HTTP_X_HRMS_TOKEN=admin_token)
+        tab2_me = self.client.get('/api/me/', HTTP_X_TAB_AUTH='1', HTTP_X_HRMS_TOKEN=emp_token)
+        self.assertEqual(tab1_me.json()['role'], 'admin')
+        self.assertEqual(tab2_me.json()['role'], 'employee')
+
+        self.assertEqual(self.client.get('/api/employees/', HTTP_X_TAB_AUTH='1', HTTP_X_HRMS_TOKEN=admin_token).status_code, 200)
+        self.assertEqual(self.client.get('/api/employees/', HTTP_X_TAB_AUTH='1', HTTP_X_HRMS_TOKEN=emp_token).status_code, 403)
+        self.assertEqual(self.client.get('/api/audit-logs/', HTTP_X_TAB_AUTH='1', HTTP_X_HRMS_TOKEN=admin_token).status_code, 200)
+        self.assertEqual(self.client.get('/api/audit-logs/', HTTP_X_TAB_AUTH='1', HTTP_X_HRMS_TOKEN=emp_token).status_code, 403)
+
+        # Tampered token rejected
+        self.assertEqual(self.client.get('/api/me/', HTTP_X_TAB_AUTH='1', HTTP_X_HRMS_TOKEN=admin_token + 'tamper').status_code, 401)
+
+        # Logging out Tab 2 does not break Tab 1
+        self.assertEqual(self.client.post('/api/logout/', HTTP_X_TAB_AUTH='1', HTTP_X_HRMS_TOKEN=emp_token).status_code, 200)
+        self.assertEqual(self.client.get('/api/me/', HTTP_X_TAB_AUTH='1', HTTP_X_HRMS_TOKEN=admin_token).status_code, 200)
+
+        # Changing password invalidates old token and returns refreshed valid token
+        pw_res = self.client.post(
+            '/api/employees/0/change-password/',
+            data=json.dumps({'old_password': '1234', 'new_password': 'newadminpass'}),
+            content_type='application/json',
+            HTTP_X_TAB_AUTH='1',
+            HTTP_X_HRMS_TOKEN=admin_token,
+        )
+        self.assertEqual(pw_res.status_code, 200)
+        refreshed_admin_token = pw_res.json()['token']
+        self.assertEqual(self.client.get('/api/me/', HTTP_X_TAB_AUTH='1', HTTP_X_HRMS_TOKEN=admin_token).status_code, 401)
+        self.assertEqual(self.client.get('/api/me/', HTTP_X_TAB_AUTH='1', HTTP_X_HRMS_TOKEN=refreshed_admin_token).status_code, 200)
