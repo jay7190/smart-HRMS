@@ -12,7 +12,7 @@ from django.shortcuts import render
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt, ensure_csrf_cookie
 
-from .models import Attendance, Career, Department, Employee, LeaveRequest, Shift, SystemConfig
+from .models import Attendance, AuditLog, Career, Department, Employee, LeaveRequest, Shift, SystemConfig
 
 LEAVE_ANNUAL_LIMITS = {
     'Paid Leave': 18,
@@ -62,6 +62,43 @@ def get_configured_now():
     except Exception:
         tz = timezone.get_current_timezone()
     return timezone.localtime(timezone.now(), tz), cfg
+
+
+def _get_client_ip(request):
+    xff = request.META.get('HTTP_X_FORWARDED_FOR')
+    if xff:
+        return xff.split(',')[0].strip()[:45]
+    return (request.META.get('REMOTE_ADDR') or '')[:45]
+
+
+def record_audit_log(request, action, module, target='', details='', status='Success', actor=None):
+    try:
+        user = actor if actor is not None else get_session_user(request)
+        if user:
+            actor_name = user.get('name') or user.get('email') or 'User'
+            if user.get('code'):
+                actor_name = f"{actor_name} ({user['code']})"
+            actor_role = user.get('role', 'user')
+            actor_email = user.get('email', '')
+        else:
+            actor_name = 'Anonymous'
+            actor_role = 'guest'
+            actor_email = ''
+
+        AuditLog.objects.create(
+            actor_name=str(actor_name)[:150],
+            actor_role=str(actor_role)[:20],
+            actor_email=str(actor_email)[:254],
+            action=str(action)[:60],
+            module=str(module)[:40],
+            target=str(target)[:150],
+            details=str(details),
+            ip_address=_get_client_ip(request),
+            status=str(status)[:20],
+        )
+    except Exception:
+        # Never block primary action if audit logging encounters an unexpected DB issue
+        pass
 
 
 # Helper to serialize decimal fields to float (never exposing password)
@@ -123,11 +160,21 @@ def login_api(request):
             'email': cfg.admin_email,
         }
         request.session['hrms_user'] = user_payload
+        record_audit_log(request, 'LOGIN', 'Auth', target=cfg.admin_email, details='Admin logged into portal.', actor=user_payload)
         return JsonResponse({'status': 'success', **user_payload})
 
     emp = Employee.objects.filter(email__iexact=email).first()
     if emp and emp.check_password(password):
         if emp.status == 'Remove Employee':
+            record_audit_log(
+                request,
+                'LOGIN_FAILED',
+                'Auth',
+                target=emp.email,
+                details='Deactivated account attempted login.',
+                status='Failed',
+                actor={'name': f'{emp.first_name} {emp.last_name}', 'code': emp.employee_id, 'role': 'employee', 'email': emp.email},
+            )
             return JsonResponse({'status': 'error', 'message': 'This account has been deactivated.'}, status=403)
         request.session.cycle_key()
         user_payload = {
@@ -138,14 +185,27 @@ def login_api(request):
             'code': emp.employee_id,
         }
         request.session['hrms_user'] = user_payload
+        record_audit_log(request, 'LOGIN', 'Auth', target=emp.email, details='Employee logged into portal.', actor=user_payload)
         return JsonResponse({'status': 'success', **user_payload})
 
+    record_audit_log(
+        request,
+        'LOGIN_FAILED',
+        'Auth',
+        target=email,
+        details='Invalid email or password attempt.',
+        status='Failed',
+        actor={'name': email, 'role': 'guest', 'email': email},
+    )
     return JsonResponse({'status': 'error', 'message': 'Invalid email or password.'}, status=400)
 
 
 def logout_api(request):
     if request.method != 'POST':
         return method_not_allowed()
+    user = get_session_user(request)
+    if user:
+        record_audit_log(request, 'LOGOUT', 'Auth', target=user.get('email', ''), details='User logged out of portal.', actor=user)
     request.session.flush()
     return JsonResponse({'status': 'success', 'message': 'Logged out successfully.'})
 
@@ -396,21 +456,19 @@ def dashboard_stats_api(request):
 
     pending_leaves = LeaveRequest.objects.filter(status='Pending').count()
 
-    activities = [
-        {"time": "Just now", "type": "system", "message": "Smart HRMS portal active and synchronized."}
-    ]
-    for att in Attendance.objects.select_related('employee').order_by('-id')[:3]:
+    activities = []
+    for log in AuditLog.objects.all()[:6]:
+        local_dt = timezone.localtime(log.created_at, now_dt.tzinfo)
+        time_label = local_dt.strftime('%H:%M') if local_dt.date() == today else local_dt.strftime('%b %d')
         activities.append({
-            "time": att.date.strftime('%b %d') if att.date != today else "Today",
-            "type": "attendance",
-            "message": f"{att.employee.first_name} {att.employee.last_name} clocked in as {att.status}.",
+            "time": time_label,
+            "type": log.module.lower(),
+            "message": f"{log.actor_name}: {log.details or log.action}",
         })
-    for l in LeaveRequest.objects.select_related('employee').order_by('-applied_on')[:2]:
-        activities.append({
-            "time": l.applied_on.strftime('%b %d'),
-            "type": "leave",
-            "message": f"{l.employee.first_name} requested {l.leave_type} ({l.status}).",
-        })
+    if not activities:
+        activities = [
+            {"time": "Just now", "type": "system", "message": "Smart HRMS portal active and synchronized."}
+        ]
 
     notifs = []
     for pr in LeaveRequest.objects.filter(status='Pending').select_related('employee').order_by('-id'):
@@ -567,6 +625,13 @@ def employee_list_api(request):
             )
             emp.set_password(raw_pwd)
             emp.save()
+            record_audit_log(
+                request,
+                'CREATE_EMPLOYEE',
+                'Employees',
+                target=f"{emp.first_name} {emp.last_name} ({emp.employee_id})",
+                details=f"Added employee {emp.first_name} {emp.last_name} as {emp.role} ({emp.status}).",
+            )
             return JsonResponse({'status': 'success', 'employee': serialize_employee(emp)}, status=201)
         except IntegrityError:
             return JsonResponse({'status': 'error', 'message': 'Duplicate employee ID or email.'}, status=400)
@@ -696,10 +761,25 @@ def employee_detail_api(request, emp_id):
                 emp.shift = None
 
         emp.save()
+        record_audit_log(
+            request,
+            'UPDATE_EMPLOYEE',
+            'Employees',
+            target=f"{emp.first_name} {emp.last_name} ({emp.employee_id})",
+            details=f"Updated profile for {emp.first_name} {emp.last_name} ({emp.role}, {emp.status}).",
+        )
         return JsonResponse({'status': 'success', 'employee': serialize_employee(emp)})
 
     # DELETE
+    emp_label = f"{emp.first_name} {emp.last_name} ({emp.employee_id})"
     emp.delete()
+    record_audit_log(
+        request,
+        'DELETE_EMPLOYEE',
+        'Employees',
+        target=emp_label,
+        details=f"Deleted employee record {emp_label}.",
+    )
     return JsonResponse({'status': 'success', 'message': 'Employee deleted'})
 
 
@@ -822,6 +902,13 @@ def leave_list_api(request):
             reason=reason,
             status='Pending',
         )
+        record_audit_log(
+            request,
+            'SUBMIT_LEAVE',
+            'Leave',
+            target=f"{emp.first_name} {emp.last_name} ({emp.employee_id})",
+            details=f"Submitted {leave_type} request ({start_date} to {end_date}).",
+        )
         return JsonResponse({'status': 'success', 'leave_id': l.id})
 
     return method_not_allowed()
@@ -867,6 +954,13 @@ def leave_action_api(request, req_id):
                     req.employee.status = 'Active'
                     req.employee.save(update_fields=['status'])
 
+        record_audit_log(
+            request,
+            f'{status.upper()}_LEAVE' if status == 'Rejected' else 'APPROVE_LEAVE',
+            'Leave',
+            target=f"{req.employee.first_name} {req.employee.last_name} ({req.employee.employee_id})",
+            details=f"{status} {req.leave_type} request #{req.id} ({req.start_date} to {req.end_date}).",
+        )
         return JsonResponse({'status': 'success', 'message': f'Leave request {status.lower()}'})
 
     if request.method == 'DELETE':
@@ -875,7 +969,7 @@ def leave_action_api(request, req_id):
             return err
 
         try:
-            req = LeaveRequest.objects.get(id=req_id)
+            req = LeaveRequest.objects.select_related('employee').get(id=req_id)
         except LeaveRequest.DoesNotExist:
             return JsonResponse({'status': 'error', 'message': 'Leave request not found.'}, status=404)
 
@@ -885,7 +979,16 @@ def leave_action_api(request, req_id):
         if req.status != 'Pending':
             return JsonResponse({'status': 'error', 'message': 'Only pending leave requests can be withdrawn.'}, status=400)
 
+        target_label = f"{req.employee.first_name} {req.employee.last_name} ({req.employee.employee_id})"
+        leave_desc = f"{req.leave_type} #{req.id} ({req.start_date} to {req.end_date})"
         req.delete()
+        record_audit_log(
+            request,
+            'WITHDRAW_LEAVE',
+            'Leave',
+            target=target_label,
+            details=f"Withdrew pending {leave_desc}.",
+        )
         return JsonResponse({'status': 'success', 'message': 'Leave request withdrawn successfully.'})
 
     return method_not_allowed()
@@ -992,6 +1095,13 @@ def attendance_clock_api(request):
             clock_in=now_time,
             status=status,
         )
+        record_audit_log(
+            request,
+            'CLOCK_IN',
+            'Attendance',
+            target=f"{emp.first_name} {emp.last_name} ({emp.employee_id})",
+            details=f"Clocked in at {now_time.strftime('%H:%M:%S')} ({status}).",
+        )
         return JsonResponse({
             'status': 'success',
             'message': 'Clock in success',
@@ -1008,6 +1118,13 @@ def attendance_clock_api(request):
 
         att.clock_out = now_time
         att.save()
+        record_audit_log(
+            request,
+            'CLOCK_OUT',
+            'Attendance',
+            target=f"{emp.first_name} {emp.last_name} ({emp.employee_id})",
+            details=f"Clocked out at {now_time.strftime('%H:%M:%S')}.",
+        )
         return JsonResponse({
             'status': 'success',
             'message': 'Clock out success',
@@ -1056,6 +1173,13 @@ def payroll_api(request):
     total_deductions = prof_tax + pf + income_tax
     net_pay = gross_earnings - total_deductions
 
+    record_audit_log(
+        request,
+        'GENERATE_PAYSLIP',
+        'Payroll',
+        target=f"{emp.first_name} {emp.last_name} ({emp.employee_id})",
+        details=f"Generated payslip for {month_year} (Net: ₹{round(net_pay, 2)}).",
+    )
     return JsonResponse({
         'employee_id': emp.employee_id,
         'employee_name': f"{emp.first_name} {emp.last_name}",
@@ -1134,6 +1258,13 @@ def careers_list_api(request):
             experience=experience,
             status=status,
         )
+        record_audit_log(
+            request,
+            'CREATE_CAREER',
+            'Careers',
+            target=career.title,
+            details=f"Created job opening '{career.title}' ({career.status}).",
+        )
         return JsonResponse({'status': 'success', 'career': _serialize_career(career)}, status=201)
 
     return method_not_allowed()
@@ -1185,9 +1316,24 @@ def career_detail_api(request, career_id):
                 career.department = None
 
         career.save()
+        record_audit_log(
+            request,
+            'UPDATE_CAREER',
+            'Careers',
+            target=career.title,
+            details=f"Updated job opening '{career.title}' ({career.status}).",
+        )
         return JsonResponse({'status': 'success', 'career': _serialize_career(career)})
 
+    career_title = career.title
     career.delete()
+    record_audit_log(
+        request,
+        'DELETE_CAREER',
+        'Careers',
+        target=career_title,
+        details=f"Deleted job opening '{career_title}'.",
+    )
     return JsonResponse({'status': 'success'})
 
 
@@ -1216,9 +1362,11 @@ def change_password_api(request, emp_id):
             return JsonResponse({'status': 'error', 'message': 'Administrator permission required.'}, status=403)
         cfg = SystemConfig.get_solo()
         if not cfg.check_admin_password(old_password):
+            record_audit_log(request, 'CHANGE_PASSWORD_FAILED', 'Settings', target=cfg.admin_email, details='Admin password change failed (incorrect current password).', status='Failed')
             return JsonResponse({'status': 'error', 'message': 'Current admin password does not match'}, status=400)
         cfg.set_admin_password(new_password)
         cfg.save()
+        record_audit_log(request, 'CHANGE_PASSWORD', 'Settings', target=cfg.admin_email, details='Admin updated portal password.')
         return JsonResponse({'status': 'success', 'message': 'Admin password changed successfully'})
 
     if not is_session_admin and user.get('id') != emp_id:
@@ -1231,10 +1379,12 @@ def change_password_api(request, emp_id):
 
     if not is_session_admin:
         if not emp.check_password(old_password):
+            record_audit_log(request, 'CHANGE_PASSWORD_FAILED', 'Settings', target=f"{emp.first_name} {emp.last_name} ({emp.employee_id})", details='Employee password change failed (incorrect current password).', status='Failed')
             return JsonResponse({'status': 'error', 'message': 'Current password does not match'}, status=400)
 
     emp.set_password(new_password)
     emp.save()
+    record_audit_log(request, 'CHANGE_PASSWORD', 'Settings', target=f"{emp.first_name} {emp.last_name} ({emp.employee_id})", details='Portal password updated.')
     return JsonResponse({'status': 'success', 'message': 'Password changed successfully'})
 
 
@@ -1308,6 +1458,13 @@ def settings_api(request):
             cfg.default_grace_period = grace
 
         cfg.save()
+        record_audit_log(
+            request,
+            'UPDATE_SETTINGS',
+            'Settings',
+            target=cfg.org_name,
+            details=f"Updated system config (TZ: {cfg.timezone}, Shift Start: {cfg.default_shift_start.strftime('%H:%M')}, Grace: {cfg.default_grace_period}m).",
+        )
         return JsonResponse({
             'status': 'success',
             'message': 'Settings saved successfully!',
@@ -1318,6 +1475,61 @@ def settings_api(request):
         })
 
     return method_not_allowed()
+
+
+def audit_logs_api(request):
+    if request.method != 'GET':
+        return method_not_allowed()
+
+    _, err = require_auth(request, admin_only=True)
+    if err:
+        return err
+
+    q = (request.GET.get('q') or '').strip()
+    module = (request.GET.get('module') or '').strip()
+    status = (request.GET.get('status') or '').strip()
+    raw_limit = request.GET.get('limit', '150')
+    limit, limit_err = parse_int(raw_limit, 'limit')
+    if limit_err or limit <= 0:
+        return JsonResponse({'status': 'error', 'message': 'Invalid limit parameter.'}, status=400)
+    limit = min(limit, 500)
+
+    logs = AuditLog.objects.all()
+    if q:
+        logs = logs.filter(
+            Q(actor_name__icontains=q) |
+            Q(actor_email__icontains=q) |
+            Q(action__icontains=q) |
+            Q(target__icontains=q) |
+            Q(details__icontains=q) |
+            Q(ip_address__icontains=q)
+        )
+    if module:
+        logs = logs.filter(module__iexact=module)
+    if status:
+        logs = logs.filter(status__iexact=status)
+
+    now_dt, _ = get_configured_now()
+    tz = now_dt.tzinfo
+
+    data = []
+    for log in logs[:limit]:
+        local_dt = timezone.localtime(log.created_at, tz)
+        data.append({
+            'id': log.id,
+            'actor_name': log.actor_name,
+            'actor_role': log.actor_role,
+            'actor_email': log.actor_email,
+            'action': log.action,
+            'module': log.module,
+            'target': log.target,
+            'details': log.details,
+            'ip_address': log.ip_address or '-',
+            'status': log.status,
+            'timestamp': local_dt.strftime('%Y-%m-%d %H:%M:%S'),
+        })
+
+    return JsonResponse({'status': 'success', 'logs': data, 'total': len(data)})
 
 
 @csrf_exempt
@@ -1366,6 +1578,14 @@ Website Source: Smart HRMS Commercial Platform
     except Exception:
         pass
 
+    record_audit_log(
+        request,
+        'LEAD_INQUIRY',
+        'Leads',
+        target=f"{name} ({company})",
+        details=f"Submitted demo/trial inquiry from {email}.",
+        actor={'name': name, 'role': 'guest', 'email': email if '@' in email else ''},
+    )
     return JsonResponse({
         'status': 'success',
         'message': f'Thank you {name}! Your inquiry has been received.',

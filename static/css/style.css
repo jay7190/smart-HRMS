@@ -1238,9 +1238,42 @@ select option {
 
 .status-badge.active,
 .status-badge.present,
-.status-badge.approved {
+.status-badge.approved,
+.status-badge.success {
     background-color: var(--success-glow);
     color: var(--success-color);
+}
+
+.status-badge.inactive,
+.status-badge.absent,
+.status-badge.rejected,
+.status-badge.failed {
+    background-color: var(--danger-glow);
+    color: var(--danger-color);
+}
+
+.audit-module-tag {
+    display: inline-block;
+    padding: 3px 9px;
+    border-radius: 8px;
+    font-size: 0.74rem;
+    font-weight: 600;
+    background-color: rgba(99, 102, 241, 0.14);
+    color: var(--primary-color);
+}
+
+.audit-action-code {
+    font-size: 0.75rem;
+    padding: 3px 7px;
+    border-radius: 6px;
+    background-color: rgba(255, 255, 255, 0.06);
+    border: 1px solid var(--border-color);
+    color: var(--text-color);
+    white-space: nowrap;
+}
+
+[data-theme="light"] .audit-action-code {
+    background-color: rgba(0, 0, 0, 0.04);
 }
 
 .status-badge.on-leave,
@@ -1254,13 +1287,6 @@ select option {
 .status-badge.remote {
     background-color: var(--primary-glow);
     color: var(--primary-color);
-}
-
-.status-badge.inactive,
-.status-badge.absent,
-.status-badge.rejected {
-    background-color: var(--danger-glow);
-    color: var(--danger-color);
 }
 
 .status-badge.closed {

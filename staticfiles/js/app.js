@@ -141,6 +141,7 @@ function getPageIdFromPath() {
     if (path.includes('/attendance')) return 'attendance';
     if (path.includes('/payroll')) return 'payroll';
     if (path.includes('/careers')) return 'careers';
+    if (path.includes('/audit-logs')) return 'audit-logs';
     if (path.includes('/settings')) return 'settings';
     return null;
 }
@@ -192,7 +193,7 @@ async function checkSession() {
         applyUserRoleUI();
 
         const initialPage = getPageIdFromPath();
-        const adminPages = ['dashboard', 'employees', 'payroll', 'careers'];
+        const adminPages = ['dashboard', 'employees', 'payroll', 'careers', 'audit-logs'];
         if (initialPage) {
             if (user.role !== 'admin' && adminPages.includes(initialPage)) {
                 openPage('profile', false);
@@ -233,7 +234,7 @@ function setupEventListeners() {
     window.addEventListener('popstate', () => {
         const initialPage = getPageIdFromPath();
         if (initialPage && appState.currentUser) {
-            const adminPages = ['dashboard', 'employees', 'payroll', 'careers'];
+            const adminPages = ['dashboard', 'employees', 'payroll', 'careers', 'audit-logs'];
             if (appState.currentUser.role !== 'admin' && adminPages.includes(initialPage)) {
                 openPage('profile', false);
             } else {
@@ -358,6 +359,16 @@ function setupEventListeners() {
 
     // Settings save (persisted to backend)
     document.getElementById('save-settings-btn').addEventListener('click', saveSettings);
+
+    // Admin Audit Log filters & refresh
+    const auditSearch = document.getElementById('audit-search-input');
+    if (auditSearch) auditSearch.addEventListener('input', loadAuditLogs);
+    const auditModule = document.getElementById('audit-module-filter');
+    if (auditModule) auditModule.addEventListener('change', loadAuditLogs);
+    const auditStatus = document.getElementById('audit-status-filter');
+    if (auditStatus) auditStatus.addEventListener('change', loadAuditLogs);
+    const auditRefresh = document.getElementById('btn-refresh-audit-logs');
+    if (auditRefresh) auditRefresh.addEventListener('click', loadAuditLogs);
 
     // Clear notifications trigger
     document.getElementById('clear-notifications').addEventListener('click', (e) => {
@@ -540,7 +551,7 @@ function selectTheme(theme) {
 }
 
 function openPage(pageId, pushState = true) {
-    const adminPages = ['dashboard', 'employees', 'payroll', 'careers'];
+    const adminPages = ['dashboard', 'employees', 'payroll', 'careers', 'audit-logs'];
     if (appState.currentUser && appState.currentUser.role !== 'admin' && adminPages.includes(pageId) && pageId !== 'dashboard') {
         pageId = 'profile';
     }
@@ -555,6 +566,7 @@ function openPage(pageId, pushState = true) {
         'attendance': '/attendance/',
         'payroll': '/payroll/',
         'careers': '/careers/',
+        'audit-logs': '/audit-logs/',
         'settings': '/settings/'
     };
 
@@ -588,6 +600,7 @@ function openPage(pageId, pushState = true) {
         'attendance': { title: 'Attendance Tracker', subtitle: 'Monitor daily attendance logs and calendar sheets.' },
         'payroll': { title: 'Payroll Portal', subtitle: 'Calculate salaries, allowances, deductions and print payslips.' },
         'careers': { title: 'Careers Manager', subtitle: 'Post job openings, track experience requirements and active recruiting.' },
+        'audit-logs': { title: 'System Log History', subtitle: 'Complete admin-only audit trail of all actions across the application.' },
         'settings': { title: 'Settings', subtitle: 'System-wide preferences, shift schedules, and theme config.' }
     };
 
@@ -609,6 +622,8 @@ function openPage(pageId, pushState = true) {
         loadPayrollPortal();
     } else if (pageId === 'careers') {
         loadCareersManagement();
+    } else if (pageId === 'audit-logs') {
+        loadAuditLogs();
     } else if (pageId === 'settings') {
         fetchSettings();
     }
@@ -2459,4 +2474,65 @@ async function submitChangePasswordForm(e) {
     } catch (err) {
         showToast('API Connection Error', 'danger');
     }
+}
+
+// --- ADMIN SYSTEM LOG HISTORY MODULE ---
+async function loadAuditLogs() {
+    if (!appState.currentUser || appState.currentUser.role !== 'admin') return;
+
+    const q = (document.getElementById('audit-search-input')?.value || '').trim();
+    const module = document.getElementById('audit-module-filter')?.value || '';
+    const status = document.getElementById('audit-status-filter')?.value || '';
+
+    const params = new URLSearchParams();
+    if (q) params.set('q', q);
+    if (module) params.set('module', module);
+    if (status) params.set('status', status);
+
+    const tbody = document.getElementById('audit-logs-table-body');
+    const countEl = document.getElementById('audit-logs-count');
+
+    try {
+        const response = await apiFetch(`/api/audit-logs/?${params.toString()}`);
+        if (!response.ok) {
+            if (tbody) tbody.innerHTML = '<tr><td colspan="8" style="text-align:center; color:var(--danger-color)">Failed to load log history.</td></tr>';
+            return;
+        }
+        const data = await response.json();
+        const logs = data.logs || [];
+        if (countEl) countEl.innerText = `${logs.length} event(s)`;
+        renderAuditLogsTable(logs);
+    } catch (e) {
+        if (tbody) tbody.innerHTML = '<tr><td colspan="8" style="text-align:center; color:var(--danger-color)">Connection error loading logs.</td></tr>';
+    }
+}
+
+function renderAuditLogsTable(logs) {
+    const tbody = document.getElementById('audit-logs-table-body');
+    if (!tbody) return;
+    tbody.innerHTML = '';
+
+    if (!logs || logs.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="8" style="text-align:center; color:var(--text-muted)">No activity logs match your filters.</td></tr>';
+        return;
+    }
+
+    logs.forEach(log => {
+        const statusClass = (log.status || '').toLowerCase() === 'failed' ? 'failed' : 'success';
+        const tr = document.createElement('tr');
+        tr.innerHTML = `
+            <td style="white-space:nowrap; font-size:0.8rem; color:var(--text-muted);">${escapeHtml(log.timestamp)}</td>
+            <td>
+                <div style="font-weight:600;">${escapeHtml(log.actor_name)}</div>
+                <div style="font-size:0.72rem; color:var(--text-muted); text-transform:uppercase;">${escapeHtml(log.actor_role)}</div>
+            </td>
+            <td><span class="audit-module-tag">${escapeHtml(log.module)}</span></td>
+            <td><code class="audit-action-code">${escapeHtml(log.action)}</code></td>
+            <td>${escapeHtml(log.target || '-')}</td>
+            <td style="max-width:280px;">${escapeHtml(log.details || '-')}</td>
+            <td style="font-size:0.78rem; color:var(--text-muted);">${escapeHtml(log.ip_address || '-')}</td>
+            <td><span class="status-badge ${statusClass}">${escapeHtml(log.status)}</span></td>
+        `;
+        tbody.appendChild(tr);
+    });
 }

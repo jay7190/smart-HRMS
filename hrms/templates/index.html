@@ -14,7 +14,7 @@
     <!-- Lucide Icons -->
     <script src="https://unpkg.com/lucide@latest"></script>
     <!-- Custom Style -->
-    <link rel="stylesheet" href="{% static 'css/style.css' %}?v=5.0">
+    <link rel="stylesheet" href="{% static 'css/style.css' %}?v=6.0">
 </head>
 <body>
     <!-- Login Landing Page Overlay -->
@@ -99,6 +99,12 @@
                         <a href="javascript:void(0)">
                             <i data-lucide="briefcase"></i>
                             <span>Careers Manager</span>
+                        </a>
+                    </li>
+                    <li class="nav-item admin-only hidden" data-page="audit-logs" id="nav-audit-logs">
+                        <a href="javascript:void(0)">
+                            <i data-lucide="scroll-text"></i>
+                            <span>Log History</span>
                         </a>
                     </li>
                     <li class="nav-item" data-page="settings" id="nav-settings">
@@ -740,6 +746,62 @@
                         </div>
                     </div>
                 </section>
+
+                <!-- 8. SYSTEM LOG HISTORY PAGE (ADMIN ONLY) -->
+                <section class="app-page admin-only" id="audit-logs-page">
+                    <div class="page-actions-bar">
+                        <div class="filters-left">
+                            <div class="search-bar search-inner">
+                                <i data-lucide="search"></i>
+                                <input type="text" id="audit-search-input" placeholder="Search user, action, target, IP...">
+                            </div>
+                            <select id="audit-module-filter" class="form-select">
+                                <option value="">All Modules</option>
+                                <option value="Auth">Auth</option>
+                                <option value="Employees">Employees</option>
+                                <option value="Attendance">Attendance</option>
+                                <option value="Leave">Leave</option>
+                                <option value="Payroll">Payroll</option>
+                                <option value="Careers">Careers</option>
+                                <option value="Settings">Settings</option>
+                                <option value="Leads">Leads</option>
+                            </select>
+                            <select id="audit-status-filter" class="form-select">
+                                <option value="">All Statuses</option>
+                                <option value="Success">Success</option>
+                                <option value="Failed">Failed</option>
+                            </select>
+                        </div>
+                        <div class="actions-right">
+                            <span class="text-muted" id="audit-logs-count" style="font-size:0.85rem;">0 event(s)</span>
+                            <button class="btn btn-secondary" id="btn-refresh-audit-logs" type="button">
+                                <i data-lucide="refresh-cw"></i> Refresh
+                            </button>
+                        </div>
+                    </div>
+
+                    <div class="dashboard-card" style="margin-top: 24px;">
+                        <div class="card-body scroll-table-container">
+                            <table class="data-table" id="audit-logs-table">
+                                <thead>
+                                    <tr>
+                                        <th>Timestamp</th>
+                                        <th>Actor</th>
+                                        <th>Module</th>
+                                        <th>Action</th>
+                                        <th>Target</th>
+                                        <th>Details</th>
+                                        <th>IP</th>
+                                        <th>Status</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="audit-logs-table-body">
+                                    <tr><td colspan="8" style="text-align:center; color:var(--text-muted)">Loading log history...</td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                </section>
             </div>
         </main>
     </div>
@@ -926,6 +988,6 @@
     </div>
 
     <!-- Load Client Application logic -->
-    <script src="{% static 'js/app.js' %}?v=4.0"></script>
+    <script src="{% static 'js/app.js' %}?v=5.0"></script>
 </body>
 </html>

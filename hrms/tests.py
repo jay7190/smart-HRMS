@@ -4,7 +4,7 @@ import json
 from django.test import Client, TestCase
 from django.utils import timezone
 
-from hrms.models import Attendance, Career, Department, Employee, LeaveRequest, Shift, SystemConfig
+from hrms.models import Attendance, AuditLog, Career, Department, Employee, LeaveRequest, Shift, SystemConfig
 
 
 class HRMSModelAndAPITests(TestCase):
@@ -75,7 +75,7 @@ class HRMSModelAndAPITests(TestCase):
         )
 
     def test_frontend_routes_including_profile(self):
-        for path in ['/', '/dashboard/', '/employees/', '/profile/', '/attendance/', '/leave-manager/', '/payroll/', '/settings/', '/careers/']:
+        for path in ['/', '/dashboard/', '/employees/', '/profile/', '/attendance/', '/leave-manager/', '/payroll/', '/settings/', '/careers/', '/audit-logs/']:
             res = self.client.get(path)
             self.assertEqual(res.status_code, 200, f'Expected 200 for {path}')
 
@@ -478,3 +478,48 @@ class HRMSModelAndAPITests(TestCase):
         self.assertEqual(self.client.delete(f'/api/leave-requests/{pending_leave.id}/action/').status_code, 200)
         self.assertFalse(LeaveRequest.objects.filter(id=pending_leave.id).exists())
         self.assertEqual(self.client.delete(f'/api/leave-requests/{approved_leave.id}/action/').status_code, 400)
+
+    def test_audit_logs_admin_only_and_records_all_actions(self):
+        # Unauthenticated rejected (401)
+        self.assertEqual(self.client.get('/api/audit-logs/').status_code, 401)
+
+        # Employee performs login, clock in, and is blocked from viewing /api/audit-logs/ (403)
+        self.login_employee()
+        self.client.post(
+            '/api/attendance/clock/',
+            data=json.dumps({'employee_id': self.emp.id, 'action': 'clock_in'}),
+            content_type='application/json',
+        )
+        self.assertEqual(self.client.get('/api/audit-logs/').status_code, 403)
+        self.client.post('/api/logout/')
+
+        # Failed login also recorded
+        self.login_admin('wrongpass')
+
+        # Admin logs in and views audit logs with filters
+        self.login_admin()
+        self.client.get(f'/api/payroll/?employee_id={self.emp.id}')
+        self.client.post(
+            '/api/careers/',
+            data=json.dumps({'title': 'Security Analyst', 'department_id': self.dept.id, 'experience': '2-4 Years', 'status': 'Active'}),
+            content_type='application/json',
+        )
+
+        res = self.client.get('/api/audit-logs/')
+        self.assertEqual(res.status_code, 200)
+        logs = res.json()['logs']
+        actions = {l['action'] for l in logs}
+        self.assertIn('LOGIN', actions)
+        self.assertIn('LOGIN_FAILED', actions)
+        self.assertIn('LOGOUT', actions)
+        self.assertIn('CLOCK_IN', actions)
+        self.assertIn('GENERATE_PAYSLIP', actions)
+        self.assertIn('CREATE_CAREER', actions)
+
+        # Filter by module and status
+        res_failed = self.client.get('/api/audit-logs/?module=Auth&status=Failed')
+        self.assertEqual(res_failed.status_code, 200)
+        self.assertTrue(all(l['status'] == 'Failed' and l['module'] == 'Auth' for l in res_failed.json()['logs']))
+
+        # Unsupported method returns 405
+        self.assertEqual(self.client.post('/api/audit-logs/').status_code, 405)

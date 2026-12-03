@@ -153,3 +153,22 @@ class Career(models.Model):
 
     def __str__(self):
         return f"{self.title} - {self.status}"
+
+
+class AuditLog(models.Model):
+    actor_name = models.CharField(max_length=150)
+    actor_role = models.CharField(max_length=20, default='system')
+    actor_email = models.EmailField(blank=True, default='')
+    action = models.CharField(max_length=60)
+    module = models.CharField(max_length=40)
+    target = models.CharField(max_length=150, blank=True, default='')
+    details = models.TextField(blank=True, default='')
+    ip_address = models.CharField(max_length=45, blank=True, default='')
+    status = models.CharField(max_length=20, default='Success')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at', '-id']
+
+    def __str__(self):
+        return f"[{self.module}] {self.actor_name} - {self.action} ({self.status})"
