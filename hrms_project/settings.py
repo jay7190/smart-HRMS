@@ -23,13 +23,22 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 
 # Security settings
 SECRET_KEY = os.environ.get('SECRET_KEY', 'django-insecure-smart-hrms-secret-key-for-local-development')
-DEBUG = os.environ.get('DEBUG', 'True').lower() == 'true'
-ALLOWED_HOSTS = [h.strip() for h in os.environ.get('ALLOWED_HOSTS', '*').split(',') if h.strip()]
+IS_PROD = bool(os.environ.get('RENDER') or os.environ.get('VERCEL'))
+DEBUG = os.environ.get('DEBUG', 'False' if IS_PROD else 'True').lower() == 'true'
+ALLOWED_HOSTS = [h.strip() for h in os.environ.get('ALLOWED_HOSTS', '127.0.0.1,localhost' if not IS_PROD else '*').split(',') if h.strip()]
 CSRF_TRUSTED_ORIGINS = [
     'https://*.vercel.app',
+    'https://*.onrender.com',
     'http://127.0.0.1',
+    'http://127.0.0.1:8000',
     'http://localhost',
+    'http://localhost:8000',
 ]
+SESSION_COOKIE_HTTPONLY = True
+SESSION_COOKIE_SAMESITE = 'Lax'
+CSRF_COOKIE_SAMESITE = 'Lax'
+X_FRAME_OPTIONS = 'DENY'
+SECURE_CONTENT_TYPE_NOSNIFF = True
 
 # Application definition
 INSTALLED_APPS = [
@@ -165,6 +174,11 @@ else:
             }
         }
 
+# Use signed-cookie sessions on Vercel when no external DATABASE_URL is configured
+# so user login sessions persist across serverless function instances.
+if os.environ.get('VERCEL') and not DATABASE_URL:
+    SESSION_ENGINE = 'django.contrib.sessions.backends.signed_cookies'
+
 # Password validation
 AUTH_PASSWORD_VALIDATORS = [
     {
@@ -183,7 +197,7 @@ AUTH_PASSWORD_VALIDATORS = [
 
 # Internationalization
 LANGUAGE_CODE = 'en-us'
-TIME_ZONE = 'UTC'
+TIME_ZONE = os.environ.get('TIME_ZONE', 'Asia/Kolkata')
 USE_I18N = True
 USE_TZ = True
 

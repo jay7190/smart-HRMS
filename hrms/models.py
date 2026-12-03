@@ -1,4 +1,7 @@
+from datetime import time
+from django.contrib.auth.hashers import check_password as django_check_password, identify_hasher, make_password
 from django.db import models
+
 
 class Department(models.Model):
     name = models.CharField(max_length=100)
@@ -6,6 +9,7 @@ class Department(models.Model):
 
     def __str__(self):
         return self.name
+
 
 class Shift(models.Model):
     name = models.CharField(max_length=100)
@@ -15,6 +19,35 @@ class Shift(models.Model):
 
     def __str__(self):
         return f"{self.name} ({self.start_time.strftime('%H:%M')} - {self.end_time.strftime('%H:%M')})"
+
+
+class SystemConfig(models.Model):
+    org_name = models.CharField(max_length=150, default='Smart HRMS')
+    timezone = models.CharField(max_length=64, default='Asia/Kolkata')
+    default_shift_start = models.TimeField(default=time(9, 0))
+    default_grace_period = models.IntegerField(default=5)
+    admin_email = models.EmailField(default='admin@hrms.com')
+    admin_password = models.CharField(max_length=128, blank=True, default='')
+
+    def set_admin_password(self, raw_password):
+        self.admin_password = make_password(raw_password)
+
+    def check_admin_password(self, raw_password):
+        if not self.admin_password:
+            return raw_password == '1234'
+        return django_check_password(raw_password, self.admin_password)
+
+    @classmethod
+    def get_solo(cls):
+        obj, created = cls.objects.get_or_create(pk=1)
+        if created or not obj.admin_password:
+            obj.admin_password = make_password('1234')
+            obj.save(update_fields=['admin_password'])
+        return obj
+
+    def __str__(self):
+        return f"{self.org_name} Config"
+
 
 class Employee(models.Model):
     STATUS_CHOICES = [
@@ -38,6 +71,25 @@ class Employee(models.Model):
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='Active')
     bio = models.TextField(blank=True, null=True)
     password = models.CharField(max_length=128, blank=True, null=True)
+
+    def set_password(self, raw_password):
+        self.password = make_password(raw_password)
+
+    def check_password(self, raw_password):
+        if not raw_password:
+            return False
+        if not self.password:
+            return raw_password.upper() == self.employee_id.upper()
+        try:
+            identify_hasher(self.password)
+            return django_check_password(raw_password, self.password)
+        except ValueError:
+            # Support legacy plaintext records and upgrade to hashed password transparently
+            if raw_password == self.password:
+                self.password = make_password(raw_password)
+                self.save(update_fields=['password'])
+                return True
+            return False
 
     def __str__(self):
         return f"{self.first_name} {self.last_name} ({self.employee_id})"

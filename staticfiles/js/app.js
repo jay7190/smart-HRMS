@@ -3,13 +3,74 @@ let appState = {
     employees: [],
     departments: [],
     shifts: [],
+    careers: [],
     stats: {},
+    settings: { org_name: 'Smart HRMS', timezone: 'IST', shift_start: '09:00', grace_period: 5 },
     activePage: 'dashboard',
     activeClockUser: null,
     clockTimer: null,
     theme: 'dark',
-    currentUser: null
+    currentUser: null,
+    notificationsRead: false,
+    lastNotifSignature: ''
 };
+
+// Escape HTML to prevent XSS when rendering dynamic data
+function escapeHtml(value) {
+    if (value === null || value === undefined) return '';
+    return String(value)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+// Read CSRF token from cookie or meta tag
+function getCsrfToken() {
+    const cookieMatch = document.cookie.match(/(?:^|;\s*)csrftoken=([^;]+)/);
+    if (cookieMatch) return decodeURIComponent(cookieMatch[1]);
+    const meta = document.querySelector('meta[name="csrf-token"]');
+    return meta ? meta.getAttribute('content') : '';
+}
+
+// Wrapper for API calls with CSRF token & session expiry handling
+async function apiFetch(url, options = {}) {
+    const method = (options.method || 'GET').toUpperCase();
+    const headers = new Headers(options.headers || {});
+    if (!['GET', 'HEAD', 'OPTIONS', 'TRACE'].includes(method)) {
+        const csrfToken = getCsrfToken();
+        if (csrfToken) headers.set('X-CSRFToken', csrfToken);
+    }
+    const response = await fetch(url, {
+        credentials: 'same-origin',
+        ...options,
+        headers
+    });
+    if (response.status === 401 && appState.currentUser) {
+        localStorage.removeItem('currentUser');
+        appState.currentUser = null;
+        appState.activeClockUser = null;
+        document.getElementById('login-overlay-page').classList.add('active');
+        showToast('Your session has expired. Please log in again.', 'warning');
+    }
+    return response;
+}
+
+// Local date helpers (avoid UTC off-by-one issues)
+function getLocalDateStr(d = new Date()) {
+    const year = d.getFullYear();
+    const month = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${year}-${month}-${day}`;
+}
+
+function parseLocalDate(dateStr) {
+    if (!dateStr) return null;
+    const parts = String(dateStr).split('-').map(Number);
+    if (parts.length !== 3 || parts.some(Number.isNaN)) return null;
+    return new Date(parts[0], parts[1] - 1, parts[2]);
+}
 
 // DOM Content Loaded
 document.addEventListener('DOMContentLoaded', () => {
@@ -17,7 +78,7 @@ document.addEventListener('DOMContentLoaded', () => {
     setupEventListeners();
 });
 
-// Toast Notification Helper
+// Unified Toast Notification Helper
 function showToast(message, type = 'info') {
     let container = document.getElementById('toast-container');
     if (!container) {
@@ -25,55 +86,50 @@ function showToast(message, type = 'info') {
         container.id = 'toast-container';
         document.body.appendChild(container);
     }
-    
+
+    const normalizedType = type === 'error' ? 'danger' : type;
     const toast = document.createElement('div');
-    toast.className = `toast toast-${type}`;
-    
+    toast.className = `toast ${normalizedType} toast-${normalizedType}`;
+
     let iconName = 'info';
-    if (type === 'success') iconName = 'check-circle';
-    if (type === 'danger' || type === 'error') iconName = 'alert-triangle';
-    
+    if (normalizedType === 'success') iconName = 'check-circle';
+    if (normalizedType === 'warning') iconName = 'alert-triangle';
+    if (normalizedType === 'danger') iconName = 'alert-circle';
+
     toast.innerHTML = `
         <i data-lucide="${iconName}"></i>
-        <span>${message}</span>
-        <button class="toast-close" onclick="this.parentElement.remove()">&times;</button>
+        <span>${escapeHtml(message)}</span>
+        <button class="toast-close" type="button" aria-label="Close"><i data-lucide="x"></i></button>
     `;
-    
+
     container.appendChild(toast);
     if (window.lucide) lucide.createIcons();
-    
-    setTimeout(() => {
+
+    toast.querySelector('.toast-close').addEventListener('click', () => {
+        toast.remove();
+    });
+
+    requestAnimationFrame(() => {
         toast.classList.add('show');
-    }, 10);
-    
+    });
+
     setTimeout(() => {
         toast.classList.remove('show');
-        setTimeout(() => toast.remove(), 300);
-    }, 4500);
+        setTimeout(() => {
+            if (toast.parentElement) toast.remove();
+        }, 300);
+    }, 4200);
 }
 
 // Initialize Application
 async function initApp() {
-    // Load theme
     const savedTheme = localStorage.getItem('theme') || 'dark';
     selectTheme(savedTheme);
 
-    // Initial data fetch
-    await fetchDepartments();
-    await fetchEmployees();
-    await fetchShifts();
-    
-    // Check if session exists
-    checkSession();
-    
-    // Auto-update clock widget time
+    await checkSession();
     startCurrentTimeTicker();
-    
-    // Initialize UI controls
     setupMobileSidebar();
-    
-    // Initialize Page View
-    lucide.createIcons();
+    if (window.lucide) lucide.createIcons();
 }
 
 function getPageIdFromPath() {
@@ -89,56 +145,92 @@ function getPageIdFromPath() {
     return null;
 }
 
-// Check session
-function checkSession() {
-    const userStr = localStorage.getItem('currentUser');
-    if (userStr) {
-        appState.currentUser = JSON.parse(userStr);
+async function loadAuthenticatedBootstrapData() {
+    await Promise.all([
+        fetchDepartments(),
+        fetchShifts(),
+        fetchSettings()
+    ]);
+    if (appState.currentUser && appState.currentUser.role === 'admin') {
+        await fetchEmployees();
+    } else if (appState.currentUser) {
+        await fetchMyEmployeeRecord();
+    }
+}
+
+async function fetchMyEmployeeRecord() {
+    if (!appState.currentUser || appState.currentUser.role !== 'employee') return;
+    try {
+        const response = await apiFetch(`/api/employees/${appState.currentUser.id}/`);
+        if (response.ok) {
+            const emp = await response.json();
+            appState.employees = [emp];
+            appState.activeClockUser = emp;
+        }
+    } catch (e) {
+        console.error('Failed to load employee record:', e);
+    }
+}
+
+// Check server-verified session
+async function checkSession() {
+    try {
+        const res = await fetch('/api/me/', { credentials: 'same-origin' });
+        if (!res.ok) {
+            localStorage.removeItem('currentUser');
+            appState.currentUser = null;
+            document.getElementById('login-overlay-page').classList.add('active');
+            return;
+        }
+
+        const user = await res.json();
+        appState.currentUser = user;
+        localStorage.setItem('currentUser', JSON.stringify(user));
         document.getElementById('login-overlay-page').classList.remove('active');
+
+        await loadAuthenticatedBootstrapData();
         applyUserRoleUI();
-        
+
         const initialPage = getPageIdFromPath();
+        const adminPages = ['dashboard', 'employees', 'payroll', 'careers'];
         if (initialPage) {
-            // Verify if employee is trying to access admin pages
-            const adminPages = ['dashboard', 'employees', 'payroll', 'careers'];
-            if (appState.currentUser.role !== 'admin' && adminPages.includes(initialPage)) {
+            if (user.role !== 'admin' && adminPages.includes(initialPage)) {
                 openPage('profile', false);
                 window.history.replaceState({ pageId: 'profile' }, '', '/profile/');
             } else {
                 openPage(initialPage, false);
             }
+        } else if (user.role === 'admin') {
+            openPage('dashboard', false);
+            window.history.replaceState({ pageId: 'dashboard' }, '', '/dashboard/');
         } else {
-            if (appState.currentUser.role === 'admin') {
-                openPage('dashboard', false);
-                window.history.replaceState({ pageId: 'dashboard' }, '', '/dashboard/');
-            } else {
-                openPage('profile', false);
-                window.history.replaceState({ pageId: 'profile' }, '', '/profile/');
-            }
+            openPage('profile', false);
+            window.history.replaceState({ pageId: 'profile' }, '', '/profile/');
         }
-    } else {
+
+        // Ensure notifications load even when initial page isn't dashboard
+        if (appState.activePage !== 'dashboard') {
+            refreshDashboard();
+        }
+    } catch (e) {
+        console.error('Session verification failed:', e);
         document.getElementById('login-overlay-page').classList.add('active');
     }
 }
 
 // 1. EVENT LISTENERS SETUP
 function setupEventListeners() {
-    // Login form submit
     document.getElementById('login-form').addEventListener('submit', handleLogin);
-    
-    // Logout button click
     document.getElementById('btn-logout').addEventListener('click', handleLogout);
 
-    // Routing Navigation
     document.querySelectorAll('.nav-item').forEach(item => {
-        item.addEventListener('click', (e) => {
+        item.addEventListener('click', () => {
             const pageId = item.getAttribute('data-page');
             openPage(pageId);
         });
     });
 
-    // Browser back/forward button popstate handler
-    window.addEventListener('popstate', (e) => {
+    window.addEventListener('popstate', () => {
         const initialPage = getPageIdFromPath();
         if (initialPage && appState.currentUser) {
             const adminPages = ['dashboard', 'employees', 'payroll', 'careers'];
@@ -148,15 +240,10 @@ function setupEventListeners() {
                 openPage(initialPage, false);
             }
         } else if (appState.currentUser) {
-            if (appState.currentUser.role === 'admin') {
-                openPage('dashboard', false);
-            } else {
-                openPage('profile', false);
-            }
+            openPage(appState.currentUser.role === 'admin' ? 'dashboard' : 'profile', false);
         }
     });
 
-    // Redirect KPI Click to Careers tab
     const kpiCareers = document.querySelector('.kpi-card.green-glow');
     if (kpiCareers) {
         kpiCareers.style.cursor = 'pointer';
@@ -167,24 +254,40 @@ function setupEventListeners() {
         });
     }
 
-    // Theme Toggle Header Button
     document.getElementById('theme-toggle-btn').addEventListener('click', () => {
         const currentTheme = document.documentElement.getAttribute('data-theme');
         const nextTheme = currentTheme === 'dark' ? 'light' : 'dark';
         selectTheme(nextTheme);
     });
 
-    // Dropdowns (Notifications & User Settings)
     setupDropdown('notification-btn', 'notification-dropdown');
     setupDropdown('user-menu-btn', 'user-dropdown');
 
-    // Global Search Trigger
+    // User menu "My Profile" action
+    const userProfileLink = document.getElementById('user-menu-profile-link');
+    if (userProfileLink) {
+        userProfileLink.addEventListener('click', () => {
+            document.getElementById('user-dropdown').classList.remove('active');
+            if (!appState.currentUser) return;
+            if (appState.currentUser.role === 'admin') {
+                openAdminProfileModal();
+            } else {
+                openPage('profile');
+            }
+        });
+    }
+
+    // Global Search Trigger (admin only)
     document.getElementById('global-search').addEventListener('input', (e) => {
         const query = e.target.value.toLowerCase().trim();
         if (appState.currentUser && appState.currentUser.role === 'admin') {
-            openPage('employees');
-            document.getElementById('employee-search-input').value = query;
-            filterEmployees();
+            if (query || appState.activePage === 'employees') {
+                if (appState.activePage !== 'employees') {
+                    openPage('employees');
+                }
+                document.getElementById('employee-search-input').value = query;
+                filterEmployees();
+            }
         }
     });
 
@@ -253,19 +356,29 @@ function setupEventListeners() {
     const pwdForm = document.getElementById('change-password-form');
     if (pwdForm) pwdForm.addEventListener('submit', submitChangePasswordForm);
 
-    // Settings save
-    document.getElementById('save-settings-btn').addEventListener('click', () => {
-        const orgName = document.getElementById('settings-org-name').value;
-        showToast(`Settings saved for ${orgName}!`, 'success');
-    });
+    // Settings save (persisted to backend)
+    document.getElementById('save-settings-btn').addEventListener('click', saveSettings);
 
     // Clear notifications trigger
     document.getElementById('clear-notifications').addEventListener('click', (e) => {
         e.preventDefault();
+        appState.notificationsRead = true;
         const badge = document.querySelector('.notification-badge');
         if (badge) badge.classList.add('hidden');
         document.querySelectorAll('.notification-item').forEach(item => item.classList.remove('unread'));
         showToast('All notifications marked as read.', 'info');
+    });
+
+    // Close modals/dropdowns/mobile drawer on Escape
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+            closeEmployeeModal();
+            closeCareerModal();
+            closeChangePasswordModal();
+            document.getElementById('profile-modal').classList.remove('active');
+            document.querySelectorAll('.dropdown-menu').forEach(m => m.classList.remove('active'));
+            closeMobileSidebar();
+        }
     });
 }
 
@@ -274,26 +387,32 @@ async function handleLogin(e) {
     e.preventDefault();
     const email = document.getElementById('login-email-input').value.trim();
     const password = document.getElementById('login-password-input').value;
-    
+
     try {
-        const response = await fetch('/api/login/', {
+        const response = await apiFetch('/api/login/', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ email, password })
         });
         const data = await response.json();
-        
+
         if (response.ok) {
             localStorage.setItem('currentUser', JSON.stringify(data));
             appState.currentUser = data;
+            appState.notificationsRead = false;
+            appState.lastNotifSignature = '';
             document.getElementById('login-form').reset();
             document.getElementById('login-overlay-page').classList.remove('active');
-            showToast(`Logged in successfully as ${data.name}!`, 'success');
+
+            await loadAuthenticatedBootstrapData();
             applyUserRoleUI();
+            showToast(`Logged in successfully as ${data.name}!`, 'success');
+
             if (data.role === 'admin') {
                 openPage('dashboard');
             } else {
                 openPage('profile');
+                refreshDashboard();
             }
         } else {
             showToast(data.message || 'Login failed. Please verify credentials.', 'danger');
@@ -304,10 +423,20 @@ async function handleLogin(e) {
     }
 }
 
-function handleLogout() {
+async function handleLogout() {
+    try {
+        await apiFetch('/api/logout/', { method: 'POST' });
+    } catch (e) {
+        console.error('Logout request error:', e);
+    }
     localStorage.removeItem('currentUser');
     appState.currentUser = null;
     appState.activeClockUser = null;
+    appState.employees = [];
+    appState.notificationsRead = false;
+    appState.lastNotifSignature = '';
+    document.getElementById('user-dropdown').classList.remove('active');
+    closeMobileSidebar();
     document.getElementById('login-overlay-page').classList.add('active');
     resetClockWidget();
     window.history.pushState({}, '', '/');
@@ -317,81 +446,75 @@ function handleLogout() {
 function applyUserRoleUI() {
     const user = appState.currentUser;
     if (!user) return;
-    
-    // Set avatars and profile menus
-    const initials = user.name.split(' ').map(n => n[0]).join('').toUpperCase().substring(0, 2);
-    
+
+    const initials = (user.name || 'US')
+        .trim()
+        .split(/\s+/)
+        .map(n => n[0] || '')
+        .join('')
+        .toUpperCase()
+        .substring(0, 2) || 'US';
+
     const avatarFull = document.getElementById('current-user-avatar');
     if (avatarFull) avatarFull.innerText = initials;
-    
-    const avatarsSmall = document.querySelectorAll('.avatar-small');
-    avatarsSmall.forEach(av => av.innerText = initials);
-    
+
+    document.querySelectorAll('.avatar-small').forEach(av => {
+        av.innerText = initials;
+    });
+
     const uName = document.querySelector('.user-name');
     if (uName) uName.innerText = user.name;
-    
+
     const uRole = document.querySelector('.user-role');
     if (uRole) {
         if (user.role === 'admin') {
             uRole.innerText = 'Super Admin';
         } else {
-            // Find their actual job title from employee cache
             const empObj = appState.employees.find(e => e.id == user.id);
             uRole.innerText = empObj ? empObj.role : 'Employee';
         }
     }
-    
-    // Modify Nav links visibility based on roles
+
     const navEmp = document.getElementById('nav-employees');
     const navPay = document.getElementById('nav-payroll');
     const navProf = document.getElementById('nav-profile');
     const navCar = document.getElementById('nav-careers');
-    
+
     const clockSel = document.querySelector('.employee-select-wrapper');
     const approvalConsole = document.querySelector('.approval-console-card');
     const attViewSel = document.querySelector('.employee-select-card-wrapper');
-    
     const kpiGrid = document.querySelector('.kpi-grid');
     const deptChartWrapper = document.getElementById('dashboard-department-chart-wrapper');
-    
+
     if (user.role === 'admin') {
         if (navEmp) navEmp.classList.remove('hidden');
         if (navPay) navPay.classList.remove('hidden');
         if (navCar) navCar.classList.remove('hidden');
         if (navProf) navProf.classList.add('hidden');
-        
-        // Show simulated employee selects
+
         if (clockSel) clockSel.classList.remove('hidden');
         if (approvalConsole) approvalConsole.classList.remove('hidden');
         if (attViewSel) attViewSel.classList.remove('hidden');
-        
-        // Show KPI grid and charts
         if (kpiGrid) kpiGrid.classList.remove('hidden');
         if (deptChartWrapper) deptChartWrapper.classList.remove('hidden');
-        
-        // Reset simulation selections
+
         populateEmployeeDropdowns();
     } else {
         if (navEmp) navEmp.classList.add('hidden');
         if (navPay) navPay.classList.add('hidden');
         if (navCar) navCar.classList.add('hidden');
         if (navProf) navProf.classList.remove('hidden');
-        
-        // Hide simulated employee selects (regular employee cannot masquerade)
+
         if (clockSel) clockSel.classList.add('hidden');
         if (approvalConsole) approvalConsole.classList.add('hidden');
         if (attViewSel) attViewSel.classList.add('hidden');
-        
-        // Hide KPI grid and charts
         if (kpiGrid) kpiGrid.classList.add('hidden');
         if (deptChartWrapper) deptChartWrapper.classList.add('hidden');
-        
-        // Auto-assign active clock and view logs to themselves
-        appState.activeClockUser = appState.employees.find(e => e.id == user.id);
+
+        appState.activeClockUser = appState.employees.find(e => e.id == user.id) || { id: user.id, employee_id: user.code, first_name: user.name };
         updateClockWidgetStatus();
     }
 
-    // Toggle admin-only settings sections
     document.querySelectorAll('.admin-only').forEach(el => {
         if (user.role === 'admin') {
             el.classList.remove('hidden');
@@ -401,14 +524,12 @@ function applyUserRoleUI() {
     });
 }
 
-
 // 2. THEME AND LAYOUT MANAGER
 function selectTheme(theme) {
     document.documentElement.setAttribute('data-theme', theme);
     localStorage.setItem('theme', theme);
     appState.theme = theme;
-    
-    // Update theme card active status in settings
+
     document.querySelectorAll('.theme-card').forEach(card => {
         if (card.getAttribute('data-theme-val') === theme) {
             card.classList.add('active');
@@ -419,8 +540,13 @@ function selectTheme(theme) {
 }
 
 function openPage(pageId, pushState = true) {
+    const adminPages = ['dashboard', 'employees', 'payroll', 'careers'];
+    if (appState.currentUser && appState.currentUser.role !== 'admin' && adminPages.includes(pageId) && pageId !== 'dashboard') {
+        pageId = 'profile';
+    }
+
     appState.activePage = pageId;
-    
+
     const pagePaths = {
         'dashboard': '/dashboard/',
         'employees': '/employees/',
@@ -431,12 +557,11 @@ function openPage(pageId, pushState = true) {
         'careers': '/careers/',
         'settings': '/settings/'
     };
-    
+
     if (pushState && pagePaths[pageId]) {
         window.history.pushState({ pageId: pageId }, '', pagePaths[pageId]);
     }
-    
-    // Toggle active classes on sidebar
+
     document.querySelectorAll('.nav-item').forEach(item => {
         if (item.getAttribute('data-page') === pageId) {
             item.classList.add('active');
@@ -445,7 +570,6 @@ function openPage(pageId, pushState = true) {
         }
     });
 
-    // Toggle pages
     document.querySelectorAll('.app-page').forEach(page => {
         if (page.id === `${pageId}-page`) {
             page.classList.add('active');
@@ -454,10 +578,8 @@ function openPage(pageId, pushState = true) {
         }
     });
 
-    // Close mobile menu if active
-    document.querySelector('.sidebar').classList.remove('mobile-active');
+    closeMobileSidebar();
 
-    // Dynamically update headers & trigger page loaders
     const pageTitles = {
         'dashboard': { title: 'Dashboard', subtitle: "Welcome back, here's your organization overview." },
         'employees': { title: 'Employee Directory', subtitle: 'Manage organization employees, roles and compensations.' },
@@ -473,7 +595,6 @@ function openPage(pageId, pushState = true) {
     document.getElementById('header-title').innerText = header.title;
     document.getElementById('header-subtitle').innerText = header.subtitle;
 
-    // Trigger tab loaders
     if (pageId === 'dashboard') {
         refreshDashboard();
     } else if (pageId === 'employees') {
@@ -488,18 +609,19 @@ function openPage(pageId, pushState = true) {
         loadPayrollPortal();
     } else if (pageId === 'careers') {
         loadCareersManagement();
+    } else if (pageId === 'settings') {
+        fetchSettings();
     }
-    
-    lucide.createIcons();
+
+    if (window.lucide) lucide.createIcons();
 }
 
 function setupDropdown(btnId, menuId) {
     const btn = document.getElementById(btnId);
     const menu = document.getElementById(menuId);
-    
+
     btn.addEventListener('click', (e) => {
         e.stopPropagation();
-        // Close all other dropdowns
         document.querySelectorAll('.dropdown-menu').forEach(m => {
             if (m.id !== menuId) m.classList.remove('active');
         });
@@ -507,72 +629,53 @@ function setupDropdown(btnId, menuId) {
     });
 
     document.addEventListener('click', (e) => {
-        if (!menu.contains(e.target) && e.target !== btn) {
+        if (!menu.contains(e.target) && !btn.contains(e.target)) {
             menu.classList.remove('active');
         }
     });
 }
 
+function closeMobileSidebar() {
+    const sidebar = document.querySelector('.sidebar');
+    const backdrop = document.getElementById('sidebar-backdrop');
+    if (sidebar) sidebar.classList.remove('mobile-active');
+    if (backdrop) backdrop.classList.remove('active');
+}
+
 function setupMobileSidebar() {
     const mobileToggle = document.getElementById('mobile-sidebar-toggle');
     const sidebar = document.querySelector('.sidebar');
-    
+    const backdrop = document.getElementById('sidebar-backdrop');
+
     mobileToggle.addEventListener('click', (e) => {
         e.stopPropagation();
-        sidebar.classList.toggle('mobile-active');
+        const isOpen = sidebar.classList.toggle('mobile-active');
+        if (backdrop) backdrop.classList.toggle('active', isOpen);
     });
+
+    if (backdrop) {
+        backdrop.addEventListener('click', closeMobileSidebar);
+    }
 
     document.addEventListener('click', (e) => {
-        if (!sidebar.contains(e.target) && sidebar.classList.contains('mobile-active')) {
-            sidebar.classList.remove('mobile-active');
+        if (!sidebar.contains(e.target) && !mobileToggle.contains(e.target) && sidebar.classList.contains('mobile-active')) {
+            closeMobileSidebar();
         }
     });
-}
-
-// 3. TOAST MESSAGES
-function showToast(message, type = 'info') {
-    const container = document.getElementById('toast-container');
-    const toast = document.createElement('div');
-    toast.className = `toast ${type}`;
-    
-    let iconName = 'info';
-    if (type === 'success') iconName = 'check-circle';
-    if (type === 'warning') iconName = 'alert-triangle';
-    if (type === 'danger') iconName = 'alert-circle';
-    
-    toast.innerHTML = `
-        <i data-lucide="${iconName}"></i>
-        <span>${message}</span>
-        <button class="toast-close"><i data-lucide="x"></i></button>
-    `;
-    
-    container.appendChild(toast);
-    lucide.createIcons();
-    
-    // Close toast trigger
-    toast.querySelector('.toast-close').addEventListener('click', () => {
-        toast.remove();
-    });
-    
-    // Auto-remove toast after 4s
-    setTimeout(() => {
-        if (toast.parentElement) toast.remove();
-    }, 4000);
 }
 
 // 4. API FETCH UTILITIES
 async function fetchDepartments() {
     try {
-        const response = await fetch('/api/departments/');
+        const response = await apiFetch('/api/departments/');
+        if (!response.ok) return;
         const data = await response.json();
         appState.departments = data;
-        
-        // Fill employee modals department dropdown
+
         const selectEls = ['employee-dept-filter', 'form-dept-select', 'form-career-dept'];
         selectEls.forEach(elId => {
             const el = document.getElementById(elId);
             if (el) {
-                // Clear except first option
                 while (el.options.length > 1) el.remove(1);
                 appState.departments.forEach(d => {
                     const opt = document.createElement('option');
@@ -588,8 +691,10 @@ async function fetchDepartments() {
 }
 
 async function fetchEmployees() {
+    if (!appState.currentUser || appState.currentUser.role !== 'admin') return;
     try {
-        const response = await fetch('/api/employees/');
+        const response = await apiFetch('/api/employees/');
+        if (!response.ok) return;
         const data = await response.json();
         appState.employees = data;
         populateEmployeeDropdowns();
@@ -601,7 +706,8 @@ async function fetchEmployees() {
 
 async function fetchShifts() {
     try {
-        const response = await fetch('/api/shifts/');
+        const response = await apiFetch('/api/shifts/');
+        if (!response.ok) return;
         const data = await response.json();
         if (data.status === 'success') {
             appState.shifts = data.shifts;
@@ -609,6 +715,53 @@ async function fetchShifts() {
         }
     } catch (err) {
         console.error('Error fetching shifts:', err);
+    }
+}
+
+async function fetchSettings() {
+    try {
+        const response = await apiFetch('/api/settings/');
+        if (!response.ok) return;
+        const data = await response.json();
+        appState.settings = data;
+
+        const orgInput = document.getElementById('settings-org-name');
+        const tzSelect = document.getElementById('settings-timezone');
+        const shiftStart = document.getElementById('settings-work-start');
+        const graceInput = document.getElementById('settings-late-grace');
+
+        if (orgInput && data.org_name) orgInput.value = data.org_name;
+        if (tzSelect && data.timezone) tzSelect.value = data.timezone;
+        if (shiftStart && data.shift_start) shiftStart.value = data.shift_start;
+        if (graceInput && data.grace_period !== undefined) graceInput.value = data.grace_period;
+    } catch (err) {
+        console.error('Failed to load settings:', err);
+    }
+}
+
+async function saveSettings() {
+    const payload = {
+        org_name: document.getElementById('settings-org-name').value,
+        timezone: document.getElementById('settings-timezone').value,
+        shift_start: document.getElementById('settings-work-start').value,
+        grace_period: parseInt(document.getElementById('settings-late-grace').value || '5', 10)
+    };
+
+    try {
+        const response = await apiFetch('/api/settings/', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+        const data = await response.json();
+        if (response.ok) {
+            appState.settings = data;
+            showToast(data.message || 'Settings saved!', 'success');
+        } else {
+            showToast(data.message || 'Failed to save settings.', 'danger');
+        }
+    } catch (e) {
+        showToast('Failed to save settings.', 'danger');
     }
 }
 
@@ -629,135 +782,60 @@ function populateEmployeeDropdowns() {
     dropdowns.forEach(dropdownId => {
         const dropdown = document.getElementById(dropdownId);
         if (!dropdown) return;
-        
+
         const currentValue = dropdown.value;
-        // Keep first option
         dropdown.innerHTML = dropdown.options[0] ? dropdown.options[0].outerHTML : '<option value="">-- Choose Employee --</option>';
-        
+
         appState.employees.forEach(emp => {
             const opt = document.createElement('option');
             opt.value = emp.id;
             opt.textContent = `${emp.first_name} ${emp.last_name} (${emp.employee_id})`;
             dropdown.appendChild(opt);
         });
-        
+
         dropdown.value = currentValue;
     });
 }
 
 // 5. DASHBOARD UTILITIES & CHARTS
 async function refreshDashboard() {
+    if (!appState.currentUser) return;
     try {
         let url = '/api/stats/';
-        if (appState.currentUser && appState.currentUser.role === 'employee') {
+        if (appState.currentUser.role === 'employee') {
             url += `?employee_id=${appState.currentUser.id}`;
         }
-        const response = await fetch(url);
+        const response = await apiFetch(url);
+        if (!response.ok) return;
         const data = await response.json();
         appState.stats = data;
-        
-        // Update stats DOM
+
         document.getElementById('kpi-total-employees').innerText = data.total_employees;
         document.getElementById('kpi-attendance-today').innerText = `${data.present_today} / ${data.active_employees}`;
         document.getElementById('kpi-leaves-today').innerText = data.leaves_today;
         document.getElementById('kpi-pending-leaves-desc').innerText = `${data.pending_leaves} pending request(s)`;
         document.getElementById('kpi-careers-open').innerText = data.open_positions;
-        
-        // Render logs table, donut chart, activity feed, and notifications
+
         renderDashboardAttendanceLogs(data.attendance_logs);
         renderDepartmentDistributionChart(data.departments);
         renderActivityFeed(data.activities);
         renderNotifications(data.notifications);
-        
     } catch (e) {
         console.error('Failed to refresh dashboard statistics:', e);
     }
 }
 
-function renderAttendanceTrendChart(trendData) {
-    if (!trendData || trendData.length === 0) return;
-    const chart = document.getElementById('attendance-line-chart');
-    const pathLine = document.getElementById('chart-path-line');
-    const pathArea = document.getElementById('chart-path-area');
-    const xLabelsContainer = document.getElementById('chart-x-labels');
-    const pointsContainer = document.getElementById('chart-data-points');
-    
-    // Width = 600, Height = 220, Grid start Y = 25, Grid end Y = 165
-    // X span = 60 to 570
-    const startX = 60;
-    const endX = 570;
-    const widthX = endX - startX;
-    const startY = 165; // 0%
-    const endY = 25;    // 100%
-    const heightY = startY - endY;
-    
-    xLabelsContainer.innerHTML = '';
-    pointsContainer.innerHTML = '';
-    
-    let pathD = '';
-    let areaD = '';
-    
-    const stepX = widthX / (trendData.length - 1);
-    
-    trendData.forEach((day, index) => {
-        const x = startX + (index * stepX);
-        // Normalize rate between 0% and 100%
-        const rate = day.rate;
-        const y = startY - (rate / 100 * heightY);
-        
-        // Add Path Point
-        if (index === 0) {
-            pathD += `M ${x} ${y}`;
-            areaD += `M ${x} ${startY} L ${x} ${y}`;
-        } else {
-            pathD += ` L ${x} ${y}`;
-            areaD += ` L ${x} ${y}`;
-        }
-        
-        if (index === trendData.length - 1) {
-            areaD += ` L ${x} ${startY} Z`;
-        }
-        
-        // Render X labels
-        const label = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-        label.setAttribute('x', x);
-        label.setAttribute('y', 195);
-        label.setAttribute('class', 'chart-x-text');
-        label.textContent = day.date;
-        xLabelsContainer.appendChild(label);
-        
-        // Render dots
-        const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-        circle.setAttribute('cx', x);
-        circle.setAttribute('cy', y);
-        circle.setAttribute('r', 5);
-        circle.setAttribute('class', 'chart-dot');
-        
-        // SVG tooltip
-        const title = document.createElementNS('http://www.w3.org/2000/svg', 'title');
-        title.textContent = `${day.date}: ${rate}% attendance`;
-        circle.appendChild(title);
-        pointsContainer.appendChild(circle);
-    });
-    
-    pathLine.setAttribute('d', pathD);
-    pathArea.setAttribute('d', areaD);
-}
-
 function renderDepartmentDistributionChart(deptData) {
     const segmentsContainer = document.getElementById('donut-segments');
     const legendContainer = document.getElementById('donut-legend');
-    
+
     segmentsContainer.innerHTML = '';
     legendContainer.innerHTML = '';
-    
+
     const colors = ['#6366f1', '#a855f7', '#10b981', '#f59e0b', '#ef4444', '#06b6d4'];
-    
-    // Total employees count for distribution ratio
-    const total = deptData.reduce((acc, d) => acc + d.count, 0);
-    
+    const total = (deptData || []).reduce((acc, d) => acc + d.count, 0);
+
     if (total === 0) {
-        // Fallback segment (100% empty state)
         const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
         circle.setAttribute('cx', 18);
         circle.setAttribute('cy', 18);
@@ -766,23 +844,19 @@ function renderDepartmentDistributionChart(deptData) {
         circle.setAttribute('stroke', 'var(--border-color)');
         circle.setAttribute('stroke-width', 2.5);
         segmentsContainer.appendChild(circle);
-        
+
         legendContainer.innerHTML = '<div class="legend-item"><span class="text-muted">No employees registered yet.</span></div>';
         return;
     }
-    
+
     let accumulatedPercent = 0;
-    
+
     deptData.forEach((dept, index) => {
         const percent = (dept.count / total) * 100;
         const color = colors[index % colors.length];
-        
-        // Circle formula: R = 15.915 results in Circumference = 100 units
-        // Stroke-dasharray = percent, 100 - percent
-        // Stroke-dashoffset = 100 - accumulatedPercent + 25 (if starting from top)
         const dashArray = `${percent} ${100 - percent}`;
         const dashOffset = 100 - accumulatedPercent;
-        
+
         const path = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
         path.setAttribute('cx', 18);
         path.setAttribute('cy', 18);
@@ -793,22 +867,20 @@ function renderDepartmentDistributionChart(deptData) {
         path.setAttribute('stroke-dasharray', dashArray);
         path.setAttribute('stroke-dashoffset', dashOffset);
         path.setAttribute('class', 'donut-segment');
-        
+
         const title = document.createElementNS('http://www.w3.org/2000/svg', 'title');
         title.textContent = `${dept.name}: ${dept.count} employee(s) (${Math.round(percent)}%)`;
         path.appendChild(title);
-        
         segmentsContainer.appendChild(path);
-        
-        // Add legend item
+
         const legItem = document.createElement('div');
         legItem.className = 'legend-item';
         legItem.innerHTML = `
             <span class="legend-color" style="background-color: ${color}"></span>
-            <span><strong>${dept.name}</strong> (${dept.count})</span>
+            <span><strong>${escapeHtml(dept.name)}</strong> (${dept.count})</span>
         `;
         legendContainer.appendChild(legItem);
-        
+
         accumulatedPercent += percent;
     });
 }
@@ -816,17 +888,17 @@ function renderDepartmentDistributionChart(deptData) {
 function renderActivityFeed(activities) {
     const list = document.getElementById('activity-feed-list');
     list.innerHTML = '';
-    
+
     if (!activities || activities.length === 0) {
         list.innerHTML = '<li class="loading-state">No recent activities found.</li>';
         return;
     }
-    
+
     activities.forEach(act => {
         const li = document.createElement('li');
         li.innerHTML = `
-            <span class="time">${act.time}</span>
-            <p>${act.message}</p>
+            <span class="time">${escapeHtml(act.time)}</span>
+            <p>${escapeHtml(act.message)}</p>
         `;
         list.appendChild(li);
     });
@@ -838,55 +910,49 @@ function startCurrentTimeTicker() {
         const now = new Date();
         const timeStr = now.toLocaleTimeString('en-US', { hour12: false });
         const dateStr = now.toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric', year: 'numeric' });
-        
+
         const timeWidget = document.getElementById('widget-current-time');
         const dateWidget = document.getElementById('widget-current-date');
-        
+
         if (timeWidget) timeWidget.innerText = timeStr;
         if (dateWidget) dateWidget.innerText = dateStr;
-        
-        // Update live clock-in elapsed duration if running
+
         updateElapsedClockTimer();
     }, 1000);
 }
 
 async function updateClockWidgetStatus() {
     if (!appState.activeClockUser) return;
-    
-    // Check local database/logs to see if they clocked in today
+
     try {
-        const response = await fetch(`/api/attendance/?employee_id=${appState.activeClockUser.id}`);
+        const response = await apiFetch(`/api/attendance/?employee_id=${appState.activeClockUser.id}`);
+        if (!response.ok) return;
         const records = await response.json();
-        
-        const todayStr = new Date().toISOString().split('T')[0];
+
+        const todayStr = getLocalDateStr();
         const userCode = appState.activeClockUser.employee_id;
-        
-        const todayRecord = records.find(r => r.employee_code === userCode && r.date === todayStr);
-        
+        const todayRecord = records.find(r => (r.employee_code === userCode || r.employee_id == appState.activeClockUser.id) && r.date === todayStr);
+
         const banner = document.getElementById('clock-status-banner');
         const bannerText = document.getElementById('clock-status-text');
         const btnIn = document.getElementById('btn-clock-in');
         const btnOut = document.getElementById('btn-clock-out');
         const timerEl = document.getElementById('elapsed-timer');
-        
+
         if (todayRecord) {
-            banner.className = "clock-status-banner online";
+            banner.className = 'clock-status-banner online';
             bannerText.innerText = `Clocked In today at ${todayRecord.clock_in} (${todayRecord.status})`;
-            
+
             if (todayRecord.clock_out && todayRecord.clock_out !== 'Active') {
-                banner.className = "clock-status-banner offline";
+                banner.className = 'clock-status-banner offline';
                 bannerText.innerText = `Clocked Out at ${todayRecord.clock_out}`;
                 btnIn.classList.add('hidden');
                 btnOut.classList.add('hidden');
                 timerEl.classList.add('hidden');
             } else {
-                // Currently clocked in
                 btnIn.classList.add('hidden');
                 btnOut.classList.remove('hidden');
-                
-                // Show elapsed timer
                 timerEl.classList.remove('hidden');
-                // Store checkin time in state for ticker
                 appState.activeClockUser.clock_in_time = todayRecord.clock_in;
             }
         } else {
@@ -899,7 +965,8 @@ async function updateClockWidgetStatus() {
 
 function resetClockWidget() {
     resetClockWidgetButtons();
-    document.getElementById('clock-employee-select').value = '';
+    const sel = document.getElementById('clock-employee-select');
+    if (sel) sel.value = '';
 }
 
 function resetClockWidgetButtons() {
@@ -908,9 +975,9 @@ function resetClockWidgetButtons() {
     const btnIn = document.getElementById('btn-clock-in');
     const btnOut = document.getElementById('btn-clock-out');
     const timerEl = document.getElementById('elapsed-timer');
-    
-    banner.className = "clock-status-banner offline";
-    bannerText.innerText = "Not Clocked In Today";
+
+    banner.className = 'clock-status-banner offline';
+    bannerText.innerText = 'Not Clocked In Today';
     btnIn.classList.remove('hidden');
     btnOut.classList.add('hidden');
     timerEl.classList.add('hidden');
@@ -918,18 +985,18 @@ function resetClockWidgetButtons() {
 
 function updateElapsedClockTimer() {
     if (!appState.activeClockUser || !appState.activeClockUser.clock_in_time || appState.activePage !== 'dashboard') return;
-    
+
     const [h, m, s] = appState.activeClockUser.clock_in_time.split(':').map(Number);
     const checkin = new Date();
-    checkin.setHours(h, m, s);
-    
+    checkin.setHours(h, m, s || 0, 0);
+
     const diff = new Date() - checkin;
-    if (diff < 0) return; // boundary safety
-    
+    if (diff < 0) return;
+
     const hrs = Math.floor(diff / 3600000);
     const mins = Math.floor((diff % 3600000) / 60000);
     const secs = Math.floor((diff % 60000) / 1000);
-    
+
     const pad = (num) => String(num).padStart(2, '0');
     document.getElementById('elapsed-time-val').innerText = `${pad(hrs)}h ${pad(mins)}m ${pad(secs)}s`;
 }
@@ -939,9 +1006,9 @@ async function clockInActiveUser() {
         showToast('Please select a simulation employee first!', 'warning');
         return;
     }
-    
+
     try {
-        const response = await fetch('/api/attendance/clock/', {
+        const response = await apiFetch('/api/attendance/clock/', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -950,13 +1017,13 @@ async function clockInActiveUser() {
             })
         });
         const data = await response.json();
-        
+
         if (response.ok) {
             showToast(`${appState.activeClockUser.first_name} clocked in successfully as ${data.attendance_status}!`, 'success');
             await updateClockWidgetStatus();
             await refreshDashboard();
         } else {
-            showToast(data.message, 'danger');
+            showToast(data.message || 'Clock in failed.', 'danger');
         }
     } catch (e) {
         showToast('API connection error', 'danger');
@@ -965,9 +1032,9 @@ async function clockInActiveUser() {
 
 async function clockOutActiveUser() {
     if (!appState.activeClockUser) return;
-    
+
     try {
-        const response = await fetch('/api/attendance/clock/', {
+        const response = await apiFetch('/api/attendance/clock/', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -976,13 +1043,13 @@ async function clockOutActiveUser() {
             })
         });
         const data = await response.json();
-        
+
         if (response.ok) {
             showToast(`${appState.activeClockUser.first_name} clocked out successfully!`, 'success');
             await updateClockWidgetStatus();
             await refreshDashboard();
         } else {
-            showToast(data.message, 'danger');
+            showToast(data.message || 'Clock out failed.', 'danger');
         }
     } catch (e) {
         showToast('API connection error', 'danger');
@@ -990,16 +1057,16 @@ async function clockOutActiveUser() {
 }
 
 // 7. EMPLOYEE DIRECTORY RENDERING
-let currentViewMode = 'grid'; // grid or list
+let currentViewMode = 'grid';
 
 function toggleEmployeeView(mode) {
     currentViewMode = mode;
-    
+
     const btnGrid = document.getElementById('view-grid-btn');
     const btnList = document.getElementById('view-list-btn');
     const viewGrid = document.getElementById('employee-cards-grid');
     const viewList = document.getElementById('employee-list-table-container');
-    
+
     if (mode === 'grid') {
         btnGrid.classList.add('active');
         btnList.classList.remove('active');
@@ -1015,15 +1082,13 @@ function toggleEmployeeView(mode) {
 
 function renderEmployeeDirectory(filteredList = null) {
     const list = filteredList || appState.employees;
-    
-    // Render Grid View
+
     const gridContainer = document.getElementById('employee-cards-grid');
     gridContainer.innerHTML = '';
-    
-    // Render List View
+
     const tableBody = document.getElementById('employee-table-body');
     tableBody.innerHTML = '';
-    
+
     if (list.length === 0) {
         const emptyState = `<div style="grid-column: 1/-1; text-align: center; padding: 40px; color: var(--text-muted);">
             <i data-lucide="users" style="width:48px; height:48px; margin-bottom:12px;"></i>
@@ -1031,36 +1096,36 @@ function renderEmployeeDirectory(filteredList = null) {
         </div>`;
         gridContainer.innerHTML = emptyState;
         tableBody.innerHTML = '<tr><td colspan="8" style="text-align:center; color:var(--text-muted)">No matching records.</td></tr>';
-        lucide.createIcons();
+        if (window.lucide) lucide.createIcons();
         return;
     }
-    
+
     list.forEach(emp => {
-        const initials = `${emp.first_name[0] || ''}${emp.last_name[0] || ''}`.toUpperCase();
-        
-        // 1. Grid card
+        const initials = `${(emp.first_name || '')[0] || ''}${(emp.last_name || '')[0] || ''}`.toUpperCase();
+        const statusClass = escapeHtml((emp.status || 'Active').toLowerCase().replace(/\s+/g, '-'));
+
         const card = document.createElement('div');
         card.className = 'emp-card';
         card.innerHTML = `
             <div class="emp-card-header">
-                <span class="status-badge ${emp.status.toLowerCase().replace(' ', '-')}">${emp.status}</span>
+                <span class="status-badge ${statusClass}">${escapeHtml(emp.status)}</span>
             </div>
-            <div class="emp-card-avatar">${initials}</div>
-            <h4 class="emp-card-name">${emp.first_name} ${emp.last_name}</h4>
-            <p class="emp-card-role">${emp.role}</p>
-            <div class="emp-card-dept">${emp.department_name}</div>
-            
+            <div class="emp-card-avatar">${escapeHtml(initials)}</div>
+            <h4 class="emp-card-name">${escapeHtml(emp.first_name)} ${escapeHtml(emp.last_name)}</h4>
+            <p class="emp-card-role">${escapeHtml(emp.role)}</p>
+            <div class="emp-card-dept">${escapeHtml(emp.department_name)}</div>
+
             <div class="emp-card-details">
                 <div class="detail-item">
                     <span>ID Code</span>
-                    <span>${emp.employee_id}</span>
+                    <span>${escapeHtml(emp.employee_id)}</span>
                 </div>
                 <div class="detail-item">
                     <span>Joined</span>
-                    <span>${emp.date_joined.split('-')[0]}</span>
+                    <span>${escapeHtml((emp.date_joined || '').split('-')[0])}</span>
                 </div>
             </div>
-            
+
             <div style="display:flex; justify-content:center; gap:8px;">
                 <button class="btn btn-secondary btn-small" onclick="viewEmployeeProfile(${emp.id})">
                     <i data-lucide="eye" style="width:14px; height:14px;"></i> Profile
@@ -1071,46 +1136,45 @@ function renderEmployeeDirectory(filteredList = null) {
             </div>
         `;
         gridContainer.appendChild(card);
-        
-        // 2. Table Row
+
         const tr = document.createElement('tr');
         tr.innerHTML = `
-            <td><strong>${emp.employee_id}</strong></td>
+            <td><strong>${escapeHtml(emp.employee_id)}</strong></td>
             <td>
                 <div style="display:flex; align-items:center; gap:10px;">
-                    <div class="avatar" style="width:30px; height:30px; font-size:0.75rem; box-shadow:none;">${initials}</div>
+                    <div class="avatar" style="width:30px; height:30px; font-size:0.75rem; box-shadow:none;">${escapeHtml(initials)}</div>
                     <div>
-                        <div style="font-weight:600;">${emp.first_name} ${emp.last_name}</div>
-                        <div style="font-size:0.75rem; color:var(--text-muted);">${emp.email}</div>
+                        <div style="font-weight:600;">${escapeHtml(emp.first_name)} ${escapeHtml(emp.last_name)}</div>
+                        <div style="font-size:0.75rem; color:var(--text-muted);">${escapeHtml(emp.email)}</div>
                     </div>
                 </div>
             </td>
-            <td>${emp.department_name}</td>
-            <td>${emp.role}</td>
+            <td>${escapeHtml(emp.department_name)}</td>
+            <td>${escapeHtml(emp.role)}</td>
             <td>₹${parseFloat(emp.salary).toLocaleString()}</td>
-            <td>${emp.date_joined}</td>
-            <td><span class="status-badge ${emp.status.toLowerCase().replace(' ', '-')}">${emp.status}</span></td>
+            <td>${escapeHtml(emp.date_joined)}</td>
+            <td><span class="status-badge ${statusClass}">${escapeHtml(emp.status)}</span></td>
             <td>
                 <div style="display:flex; gap:6px;">
                     <button class="table-action-btn" onclick="viewEmployeeProfile(${emp.id})" title="View Details"><i data-lucide="eye"></i></button>
                     <button class="table-action-btn" onclick="openEmployeeModal(true, ${emp.id})" title="Edit Employee"><i data-lucide="edit-2"></i></button>
-                    <button class="table-action-btn" onclick="deleteEmployee(${emp.id})" title="Delete Employee" style="hover:color:var(--danger-color)"><i data-lucide="trash-2"></i></button>
+                    <button class="table-action-btn delete-action-btn" onclick="deleteEmployee(${emp.id})" title="Delete Employee"><i data-lucide="trash-2"></i></button>
                 </div>
             </td>
         `;
         tableBody.appendChild(tr);
     });
-    
-    lucide.createIcons();
+
+    if (window.lucide) lucide.createIcons();
 }
 
 function filterEmployees() {
     const q = document.getElementById('employee-search-input').value.toLowerCase().trim();
     const dept = document.getElementById('employee-dept-filter').value;
     const status = document.getElementById('employee-status-filter').value;
-    
+
     let list = appState.employees;
-    
+
     if (q) {
         list = list.filter(emp => {
             const fname = (emp.first_name || '').toLowerCase();
@@ -1121,15 +1185,15 @@ function filterEmployees() {
             return fname.includes(q) || lname.includes(q) || email.includes(q) || empCode.includes(q) || role.includes(q);
         });
     }
-    
+
     if (dept) {
         list = list.filter(emp => emp.department_id == dept);
     }
-    
+
     if (status) {
         list = list.filter(emp => emp.status === status);
     }
-    
+
     renderEmployeeDirectory(list);
 }
 
@@ -1138,17 +1202,21 @@ async function openEmployeeModal(isEdit = false, empId = null) {
     const modal = document.getElementById('employee-modal');
     const title = document.getElementById('employee-modal-title');
     const form = document.getElementById('employee-form');
-    
+
     form.reset();
     document.getElementById('form-emp-id-db').value = '';
-    
+
     if (isEdit && empId) {
         title.innerText = 'Edit Employee Profile';
         const emp = appState.employees.find(e => e.id == empId);
-        
+        if (!emp) {
+            showToast('Employee record not found.', 'danger');
+            return;
+        }
+
         document.getElementById('form-emp-id-db').value = emp.id;
         document.getElementById('form-emp-code').value = emp.employee_id;
-        document.getElementById('form-emp-code').disabled = true; // Code stays unique
+        document.getElementById('form-emp-code').disabled = true;
         document.getElementById('form-emp-status').value = emp.status;
         document.getElementById('form-first-name').value = emp.first_name;
         document.getElementById('form-last-name').value = emp.last_name;
@@ -1159,18 +1227,18 @@ async function openEmployeeModal(isEdit = false, empId = null) {
         document.getElementById('form-salary').value = emp.salary;
         document.getElementById('form-joined').value = emp.date_joined;
         document.getElementById('form-bio').value = emp.bio || '';
-        document.getElementById('form-emp-password').value = emp.password || '';
+        document.getElementById('form-emp-password').value = '';
         document.getElementById('form-emp-shift').value = emp.shift_id || '';
     } else {
         title.innerText = 'Add New Employee';
         document.getElementById('form-emp-code').value = '';
         document.getElementById('form-emp-code').disabled = false;
         await fetchNextEmployeeId();
-        document.getElementById('form-joined').value = new Date().toISOString().split('T')[0];
+        document.getElementById('form-joined').value = getLocalDateStr();
         document.getElementById('form-emp-password').value = '';
         document.getElementById('form-emp-shift').value = '';
     }
-    
+
     modal.classList.add('active');
 }
 
@@ -1180,10 +1248,10 @@ function closeEmployeeModal() {
 
 async function saveEmployeeForm(e) {
     e.preventDefault();
-    
+
     const dbId = document.getElementById('form-emp-id-db').value;
     const isEdit = dbId !== '';
-    
+
     const payload = {
         employee_id: document.getElementById('form-emp-code').value.trim(),
         first_name: document.getElementById('form-first-name').value.trim(),
@@ -1199,23 +1267,23 @@ async function saveEmployeeForm(e) {
         password: document.getElementById('form-emp-password').value.trim(),
         shift_id: document.getElementById('form-emp-shift').value
     };
-    
+
     const url = isEdit ? `/api/employees/${dbId}/` : '/api/employees/';
     const method = isEdit ? 'PUT' : 'POST';
-    
+
     try {
-        const response = await fetch(url, {
+        const response = await apiFetch(url, {
             method: method,
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
         });
         const data = await response.json();
-        
+
         if (response.ok) {
             showToast(isEdit ? 'Employee profile updated!' : 'New employee registered successfully!', 'success');
             closeEmployeeModal();
             await fetchEmployees();
-            renderEmployeeDirectory();
+            filterEmployees();
             await refreshDashboard();
         } else {
             showToast(data.message || 'Error occurred while saving.', 'danger');
@@ -1227,53 +1295,92 @@ async function saveEmployeeForm(e) {
 
 async function deleteEmployee(id) {
     const emp = appState.employees.find(e => e.id == id);
-    if (!confirm(`Are you absolutely sure you want to delete employee ${emp.first_name} ${emp.last_name}?`)) return;
-    
+    const label = emp ? `${emp.first_name} ${emp.last_name}` : `ID ${id}`;
+    if (!confirm(`Are you absolutely sure you want to delete employee ${label}?`)) return;
+
     try {
-        const response = await fetch(`/api/employees/${id}/`, { method: 'DELETE' });
+        const response = await apiFetch(`/api/employees/${id}/`, { method: 'DELETE' });
         if (response.ok) {
             showToast('Employee profile deleted.', 'success');
             await fetchEmployees();
-            renderEmployeeDirectory();
+            filterEmployees();
             await refreshDashboard();
+        } else {
+            const data = await response.json().catch(() => ({}));
+            showToast(data.message || 'Failed to delete employee profile.', 'danger');
         }
     } catch (e) {
         showToast('Failed to delete employee profile.', 'danger');
     }
 }
 
+function openAdminProfileModal() {
+    const user = appState.currentUser;
+    if (!user) return;
+    const body = document.getElementById('profile-modal-body');
+    body.innerHTML = `
+        <div class="profile-preview-header">
+            <div class="profile-avatar-big">AD</div>
+            <div class="profile-meta-main">
+                <h3>${escapeHtml(user.name || 'HR Administrator')}</h3>
+                <p class="text-muted" style="font-size:0.95rem; margin-top:2px;">Super Admin &bull; Human Resources</p>
+                <span class="status-badge active">Active</span>
+            </div>
+        </div>
+        <div class="profile-grid-details">
+            <div class="profile-detail-field">
+                <span>Account Role</span>
+                <span>Super Administrator</span>
+            </div>
+            <div class="profile-detail-field">
+                <span>Portal Email</span>
+                <span>${escapeHtml(user.email || 'admin@hrms.com')}</span>
+            </div>
+        </div>
+        <div style="display:flex; gap:10px; justify-content:flex-end; margin-top:16px;">
+            <button class="btn btn-secondary btn-small" onclick="document.getElementById('profile-modal').classList.remove('active'); openPage('settings');">
+                Open Settings
+            </button>
+            <button class="btn btn-primary btn-small" onclick="document.getElementById('profile-modal').classList.remove('active'); openChangePasswordModal();">
+                Change Password
+            </button>
+        </div>
+    `;
+    document.getElementById('profile-modal').classList.add('active');
+}
+
 async function viewEmployeeProfile(id) {
     try {
-        const response = await fetch(`/api/employees/${id}/`);
-        if (!response.ok) throw new Error("Failed to fetch profile detail");
+        const response = await apiFetch(`/api/employees/${id}/`);
+        if (!response.ok) throw new Error('Failed to fetch profile detail');
         const emp = await response.json();
-        
-        const initials = `${emp.first_name[0] || ''}${emp.last_name[0] || ''}`.toUpperCase();
+
+        const initials = `${(emp.first_name || '')[0] || ''}${(emp.last_name || '')[0] || ''}`.toUpperCase();
         const body = document.getElementById('profile-modal-body');
-        
         const stats = emp.leave_stats || { pending: 0, paid_used: 0, sick_used: 0, parental_used: 0, unpaid_used: 0 };
-        
+        const statusClass = escapeHtml((emp.status || 'Active').toLowerCase().replace(/\s+/g, '-'));
+
         body.innerHTML = `
             <div class="profile-preview-header">
-                <div class="profile-avatar-big">${initials}</div>
+                <div class="profile-avatar-big">${escapeHtml(initials)}</div>
                 <div class="profile-meta-main">
-                    <h3>${emp.first_name} ${emp.last_name}</h3>
-                    <p class="text-muted" style="font-size:0.95rem; margin-top:2px;">${emp.role} &bull; ${emp.department_name}</p>
-                    <span class="status-badge ${emp.status.toLowerCase().replace(' ', '-')}">${emp.status}</span>
+                    <h3>${escapeHtml(emp.first_name)} ${escapeHtml(emp.last_name)}</h3>
+                    <p class="text-muted" style="font-size:0.95rem; margin-top:2px;">${escapeHtml(emp.role)} &bull; ${escapeHtml(emp.department_name)}</p>
+                    <span class="status-badge ${statusClass}">${escapeHtml(emp.status)}</span>
                 </div>
             </div>
             <div class="profile-grid-details">
                 <div class="profile-detail-field">
                     <span>Employee Code</span>
-                    <span>${emp.employee_id}</span>
+                    <span>${escapeHtml(emp.employee_id)}</span>
                 </div>
                 <div class="profile-detail-field">
                     <span>Work Email</span>
-                    <span>${emp.email}</span>
+                    <span>${escapeHtml(emp.email)}</span>
                 </div>
                 <div class="profile-detail-field">
                     <span>Contact Number</span>
-                    <span>${emp.phone || 'Not Provided'}</span>
+                    <span>${escapeHtml(emp.phone) || 'Not Provided'}</span>
                 </div>
                 <div class="profile-detail-field">
                     <span>Monthly Basic Salary</span>
@@ -1281,21 +1388,21 @@ async function viewEmployeeProfile(id) {
                 </div>
                 <div class="profile-detail-field">
                     <span>Date of Joining</span>
-                    <span>${emp.date_joined}</span>
+                    <span>${escapeHtml(emp.date_joined)}</span>
                 </div>
                 <div class="profile-detail-field">
                     <span>Role Tenure</span>
-                    <span>${calculateTenure(emp.date_joined)}</span>
+                    <span>${escapeHtml(calculateTenure(emp.date_joined))}</span>
                 </div>
                 <div class="profile-detail-field">
                     <span>Work Shift</span>
-                    <span>${emp.shift_name} (${emp.shift_start} - ${emp.shift_end})</span>
+                    <span>${escapeHtml(emp.shift_name)} (${escapeHtml(emp.shift_start)} - ${escapeHtml(emp.shift_end)})</span>
                 </div>
             </div>
-            
+
             <div class="profile-bio-box">
                 <h4 style="font-family:var(--font-heading); margin-bottom:8px; font-size:0.9rem;">Professional Biography / Skills</h4>
-                <p>${emp.bio || 'No professional bio added yet.'}</p>
+                <p>${escapeHtml(emp.bio) || 'No professional bio added yet.'}</p>
             </div>
 
             <div class="profile-leave-stats-box" style="margin-top:20px; border-top:1px solid var(--border-color); padding-top:20px;">
@@ -1320,7 +1427,7 @@ async function viewEmployeeProfile(id) {
                 </div>
             </div>
         `;
-        
+
         document.getElementById('profile-modal').classList.add('active');
     } catch (e) {
         showToast('Failed to load employee details.', 'danger');
@@ -1328,17 +1435,19 @@ async function viewEmployeeProfile(id) {
 }
 
 function calculateTenure(joinedDateStr) {
-    const joined = new Date(joinedDateStr);
+    const joined = parseLocalDate(joinedDateStr);
+    if (!joined) return 'Unknown';
     const now = new Date();
+    now.setHours(0, 0, 0, 0);
     const diff = now - joined;
-    if (isNaN(diff)) return 'Unknown';
-    
+    if (isNaN(diff) || diff < 0) return '0 Days';
+
     const days = Math.floor(diff / 86400000);
     if (days < 30) return `${days} Days`;
-    
+
     const months = Math.floor(days / 30);
     if (months < 12) return `${months} Month(s)`;
-    
+
     const yrs = Math.floor(months / 12);
     const remM = months % 12;
     return `${yrs} Year(s), ${remM} Month(s)`;
@@ -1346,24 +1455,26 @@ function calculateTenure(joinedDateStr) {
 
 // 8. LEAVE MANAGEMENT TAB
 async function loadLeaveManagement() {
-    // Refresh employees list
-    await fetchEmployees();
-    populateEmployeeDropdowns();
-    
-    // Set min date for leave request to today in local time
-    const todayStr = new Date().toLocaleDateString('en-CA'); // YYYY-MM-DD format
+    if (appState.currentUser && appState.currentUser.role === 'admin') {
+        await fetchEmployees();
+        populateEmployeeDropdowns();
+    } else {
+        await fetchMyEmployeeRecord();
+    }
+
+    const todayStr = getLocalDateStr();
     const leaveStartDate = document.getElementById('leave-start-date');
     const leaveEndDate = document.getElementById('leave-end-date');
     if (leaveStartDate) leaveStartDate.min = todayStr;
     if (leaveEndDate) leaveEndDate.min = todayStr;
-    
-    // Auto-select and lock leave applicant selector for employees
+
     const leaveEmpSel = document.getElementById('leave-emp-select');
     if (appState.currentUser && appState.currentUser.role === 'employee') {
+        leaveEmpSel.innerHTML = `<option value="${appState.currentUser.id}">${escapeHtml(appState.currentUser.name)} (${escapeHtml(appState.currentUser.code || '')})</option>`;
         leaveEmpSel.value = appState.currentUser.id;
         leaveEmpSel.disabled = true;
-    } else {
-        if (leaveEmpSel) leaveEmpSel.disabled = false;
+    } else if (leaveEmpSel) {
+        leaveEmpSel.disabled = false;
     }
 
     const topRow = document.querySelector('.leave-top-row');
@@ -1376,7 +1487,6 @@ async function loadLeaveManagement() {
         if (topRow) topRow.classList.remove('hidden');
     }
 
-    // Update dynamic leave balance cards for logged-in employees and HR Admin
     const balanceCardsRow = document.getElementById('leave-balance-cards-row');
     if (balanceCardsRow) {
         balanceCardsRow.classList.remove('hidden');
@@ -1390,9 +1500,9 @@ async function loadLeaveManagement() {
             document.getElementById('leave-card-icon-2').innerHTML = '<i data-lucide="thermometer"></i>';
             document.getElementById('leave-card-icon-3').className = 'card-icon parental';
             document.getElementById('leave-card-icon-3').innerHTML = '<i data-lucide="baby"></i>';
-            
+
             try {
-                const res = await fetch(`/api/employees/${appState.currentUser.id}/`);
+                const res = await apiFetch(`/api/employees/${appState.currentUser.id}/`);
                 if (res.ok) {
                     const empDetail = await res.json();
                     const stats = empDetail.leave_stats || { paid_used: 0, sick_used: 0, parental_used: 0 };
@@ -1412,10 +1522,9 @@ async function loadLeaveManagement() {
                     if (p3) p3.style.width = `${(parRem / 12) * 100}%`;
                 }
             } catch (err) {
-                console.error("Failed to load personal leave stats", err);
+                console.error('Failed to load personal leave stats', err);
             }
         } else {
-            // Admin View KPI Cards
             document.getElementById('leave-card-label-1').innerText = 'Pending Leave Requests';
             document.getElementById('leave-card-label-2').innerText = 'Employees On Leave Today';
             document.getElementById('leave-card-label-3').innerText = 'Active Workforce';
@@ -1427,7 +1536,7 @@ async function loadLeaveManagement() {
             document.getElementById('leave-card-icon-3').innerHTML = '<i data-lucide="users"></i>';
 
             try {
-                const res = await fetch('/api/stats/');
+                const res = await apiFetch('/api/stats/');
                 if (res.ok) {
                     const stats = await res.json();
                     document.getElementById('leave-balance-paid').innerText = `${stats.pending_leaves} Request(s)`;
@@ -1442,31 +1551,30 @@ async function loadLeaveManagement() {
                     if (p3) p3.style.width = `${Math.min(100, (stats.active_employees / (stats.total_employees || 1)) * 100)}%`;
                 }
             } catch (err) {
-                console.error("Failed to load admin leave stats", err);
+                console.error('Failed to load admin leave stats', err);
             }
         }
     }
-    
-    // Fetch and render leave request history
+
     try {
         let url = '/api/leave-requests/';
         if (appState.currentUser && appState.currentUser.role === 'employee') {
             url += `?employee_id=${appState.currentUser.id}`;
         }
-        const response = await fetch(url);
+        const response = await apiFetch(url);
+        if (!response.ok) return;
         const data = await response.json();
-        
+
         const container = document.getElementById('leave-history-container');
         container.innerHTML = '';
-        
-        // Render Pending Leaves Box for Employees
+
         const pendingLeavesCard = document.querySelector('.pending-leaves-card');
         const pendingList = document.getElementById('pending-leaves-list');
         if (appState.currentUser && appState.currentUser.role === 'employee' && pendingList) {
             if (pendingLeavesCard) pendingLeavesCard.classList.remove('hidden');
             const pendingData = data.filter(l => l.status === 'Pending');
             pendingList.innerHTML = '';
-            
+
             if (pendingData.length === 0) {
                 pendingList.innerHTML = '<div style="color:var(--text-muted); font-size:0.85rem; text-align:center; padding:10px 0;">No pending requests.</div>';
             } else {
@@ -1480,11 +1588,11 @@ async function loadLeaveManagement() {
                     item.style.background = 'rgba(255,255,255,0.01)';
                     item.innerHTML = `
                         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
-                            <strong style="color:var(--primary-color);">${l.leave_type}</strong>
+                            <strong style="color:var(--primary-color);">${escapeHtml(l.leave_type)}</strong>
                             <span class="status-badge pending" style="padding: 2px 8px; font-size: 0.65rem;">Pending</span>
                         </div>
-                        <div style="font-size:0.8rem; font-weight:500; margin-bottom:4px;">${l.start_date} to ${l.end_date}</div>
-                        <div style="font-size:0.75rem; color:var(--text-muted); margin-bottom:8px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${l.reason}">${calculateDaysBetween(l.start_date, l.end_date)} day(s) - "${l.reason}"</div>
+                        <div style="font-size:0.8rem; font-weight:500; margin-bottom:4px;">${escapeHtml(l.start_date)} to ${escapeHtml(l.end_date)}</div>
+                        <div style="font-size:0.75rem; color:var(--text-muted); margin-bottom:8px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(l.reason)}">${calculateDaysBetween(l.start_date, l.end_date)} day(s) - "${escapeHtml(l.reason)}"</div>
                         <button class="btn btn-danger btn-small btn-full-width" onclick="withdrawLeaveRequest(${l.id})" style="padding:4px 8px; font-size:0.72rem; display:flex; align-items:center; justify-content:center; gap:4px;">
                             <i data-lucide="trash-2"></i> Withdraw Request
                         </button>
@@ -1492,16 +1600,16 @@ async function loadLeaveManagement() {
                     pendingList.appendChild(item);
                 });
             }
-        } else {
-            if (pendingLeavesCard) pendingLeavesCard.classList.add('hidden');
+        } else if (pendingLeavesCard) {
+            pendingLeavesCard.classList.add('hidden');
         }
-        
+
         if (data.length === 0) {
             container.innerHTML = '<div style="text-align:center; color:var(--text-muted); padding:40px 0; font-size:0.95rem;">No leave applications submitted yet.</div>';
-            lucide.createIcons();
+            if (window.lucide) lucide.createIcons();
             return;
         }
-        
+
         data.forEach(l => {
             let actions = '';
             if (appState.currentUser && appState.currentUser.role === 'admin') {
@@ -1516,7 +1624,7 @@ async function loadLeaveManagement() {
                     `;
                 }
             }
-            
+
             const item = document.createElement('div');
             item.className = 'history-leave-item';
             item.style.border = '1px solid var(--border-color)';
@@ -1527,58 +1635,59 @@ async function loadLeaveManagement() {
             item.style.display = 'flex';
             item.style.flexDirection = 'column';
             item.style.gap = '12px';
-            
+
             const actionsHtml = actions ? `<div style="display:flex; gap:8px;">${actions}</div>` : '';
-            
+
             item.innerHTML = `
                 <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap: wrap; gap: 8px;">
                     <div>
-                        <div style="font-weight:700; font-size:1.05rem; color:var(--text-color);">${l.employee_name}</div>
-                        <div style="font-size:0.8rem; color:var(--text-muted); font-weight:500;">ID: ${l.employee_code}</div>
+                        <div style="font-weight:700; font-size:1.05rem; color:var(--text-color);">${escapeHtml(l.employee_name)}</div>
+                        <div style="font-size:0.8rem; color:var(--text-muted); font-weight:500;">ID: ${escapeHtml(l.employee_code)}</div>
                     </div>
-                    <span class="status-badge ${l.status.toLowerCase()}" style="padding: 6px 14px; border-radius: 20px; font-weight:600; font-size:0.75rem;">${l.status}</span>
+                    <span class="status-badge ${escapeHtml((l.status || '').toLowerCase())}" style="padding: 6px 14px; border-radius: 20px; font-weight:600; font-size:0.75rem;">${escapeHtml(l.status)}</span>
                 </div>
-                
+
                 <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 16px; border-top: 1px solid var(--border-color); border-bottom: 1px solid var(--border-color); padding: 12px 0;">
                     <div>
                         <div style="font-size:0.75rem; color:var(--text-muted); text-transform:uppercase; font-weight:600; margin-bottom:4px;">Leave Type</div>
-                        <strong style="color:var(--primary-color); font-size:0.95rem;">${l.leave_type}</strong>
+                        <strong style="color:var(--primary-color); font-size:0.95rem;">${escapeHtml(l.leave_type)}</strong>
                     </div>
                     <div>
                         <div style="font-size:0.75rem; color:var(--text-muted); text-transform:uppercase; font-weight:600; margin-bottom:4px;">Duration</div>
-                        <div style="font-weight:600; font-size:0.95rem;">${l.start_date} to ${l.end_date}</div>
+                        <div style="font-weight:600; font-size:0.95rem;">${escapeHtml(l.start_date)} to ${escapeHtml(l.end_date)}</div>
                         <div style="font-size:0.8rem; color:var(--text-muted); font-weight:500;">${calculateDaysBetween(l.start_date, l.end_date)} Day(s)</div>
                     </div>
                     <div style="grid-column: 1 / -1;">
                         <div style="font-size:0.75rem; color:var(--text-muted); text-transform:uppercase; font-weight:600; margin-bottom:4px;">Reason / Description</div>
-                        <div style="font-size:0.9rem; color:var(--text-color); font-weight:400; font-style: italic;">"${l.reason}"</div>
+                        <div style="font-size:0.9rem; color:var(--text-color); font-weight:400; font-style: italic;">"${escapeHtml(l.reason)}"</div>
                     </div>
                 </div>
-                
+
                 <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap: wrap; gap: 8px;">
-                    <div style="font-size:0.75rem; color:var(--text-muted);">Applied on: <strong>${l.applied_on}</strong></div>
+                    <div style="font-size:0.75rem; color:var(--text-muted);">Applied on: <strong>${escapeHtml(l.applied_on)}</strong></div>
                     ${actionsHtml}
                 </div>
             `;
             container.appendChild(item);
         });
-        lucide.createIcons();
+        if (window.lucide) lucide.createIcons();
     } catch (e) {
         console.error('Failed to load leave history:', e);
     }
 }
 
 function calculateDaysBetween(d1, d2) {
-    const start = new Date(d1);
-    const end = new Date(d2);
+    const start = parseLocalDate(d1);
+    const end = parseLocalDate(d2);
+    if (!start || !end) return 0;
     const diff = end - start;
     if (diff < 0) return 0;
-    return Math.floor(diff / 86400000) + 1;
+    return Math.round(diff / 86400000) + 1;
 }
 
 async function submitLeaveForm(e) {
     e.preventDefault();
-    
+
     const payload = {
         employee_id: document.getElementById('leave-emp-select').value,
         leave_type: document.getElementById('leave-type-select').value,
@@ -1586,40 +1695,34 @@ async function submitLeaveForm(e) {
         end_date: document.getElementById('leave-end-date').value,
         reason: document.getElementById('leave-reason').value.trim()
     };
-    
+
     if (!payload.start_date || !payload.end_date) {
         showToast('Start date and end date are required.', 'warning');
         return;
     }
-    
+
     const today = new Date();
-    today.setHours(0,0,0,0);
-    
-    const startParts = payload.start_date.split('-');
-    const startDate = new Date(startParts[0], startParts[1] - 1, startParts[2]);
-    startDate.setHours(0,0,0,0);
-    
-    if (startDate < today) {
+    today.setHours(0, 0, 0, 0);
+
+    const startDate = parseLocalDate(payload.start_date);
+    if (!startDate || startDate < today) {
         showToast('Cannot submit leave request for past dates.', 'warning');
         return;
     }
-    
-    const endParts = payload.end_date.split('-');
-    const endDate = new Date(endParts[0], endParts[1] - 1, endParts[2]);
-    endDate.setHours(0,0,0,0);
-    
-    if (endDate < startDate) {
+
+    const endDate = parseLocalDate(payload.end_date);
+    if (!endDate || endDate < startDate) {
         showToast('End date cannot be before start date.', 'warning');
         return;
     }
-    
+
     try {
-        const response = await fetch('/api/leave-requests/', {
+        const response = await apiFetch('/api/leave-requests/', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
         });
-        
+
         if (response.ok) {
             showToast('Leave request submitted successfully!', 'success');
             document.getElementById('leave-application-form').reset();
@@ -1636,17 +1739,20 @@ async function submitLeaveForm(e) {
 
 async function handleLeaveAction(reqId, status) {
     try {
-        const response = await fetch(`/api/leave-requests/${reqId}/action/`, {
+        const response = await apiFetch(`/api/leave-requests/${reqId}/action/`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ status: status })
         });
-        
+
         if (response.ok) {
             showToast(`Leave request ${status.toLowerCase()}!`, 'success');
             await loadLeaveManagement();
             await refreshDashboard();
-            await fetchEmployees(); // reload status
+            await fetchEmployees();
+        } else {
+            const data = await response.json().catch(() => ({}));
+            showToast(data.message || 'Action failed.', 'danger');
         }
     } catch (e) {
         showToast('Action failed.', 'danger');
@@ -1656,11 +1762,11 @@ async function handleLeaveAction(reqId, status) {
 async function withdrawLeaveRequest(reqId) {
     if (!confirm('Are you sure you want to withdraw this leave request?')) return;
     try {
-        const response = await fetch(`/api/leave-requests/${reqId}/action/`, {
+        const response = await apiFetch(`/api/leave-requests/${reqId}/action/`, {
             method: 'DELETE',
             headers: { 'Content-Type': 'application/json' }
         });
-        
+
         if (response.ok) {
             showToast('Leave request withdrawn successfully.', 'success');
             await loadLeaveManagement();
@@ -1676,9 +1782,13 @@ async function withdrawLeaveRequest(reqId) {
 
 // 9. ATTENDANCE PAGE & CALENDAR
 async function loadAttendanceTracking() {
-    await fetchEmployees();
-    populateEmployeeDropdowns();
-    
+    if (appState.currentUser && appState.currentUser.role === 'admin') {
+        await fetchEmployees();
+        populateEmployeeDropdowns();
+    } else {
+        await fetchMyEmployeeRecord();
+    }
+
     if (appState.currentUser && appState.currentUser.role === 'employee') {
         renderAttendanceCalendar(appState.currentUser.id);
     } else {
@@ -1690,8 +1800,7 @@ async function loadAttendanceTracking() {
             renderAttendanceCalendar(select.value);
         }
     }
-    
-    // Load daily organization log
+
     loadDailyOrganizationLog();
 }
 
@@ -1701,29 +1810,30 @@ async function loadDailyOrganizationLog() {
         if (appState.currentUser && appState.currentUser.role === 'employee') {
             url += `?employee_id=${appState.currentUser.id}`;
         }
-        const response = await fetch(url);
+        const response = await apiFetch(url);
+        if (!response.ok) return;
         const records = await response.json();
-        
+
         const tbody = document.getElementById('attendance-logs-table-body');
         tbody.innerHTML = '';
-        
-        const todayStr = new Date().toISOString().split('T')[0];
-        document.getElementById('current-log-date').innerText = todayStr;
-        
+
+        document.getElementById('current-log-date').innerText = getLocalDateStr();
+
         if (records.length === 0) {
             tbody.innerHTML = '<tr><td colspan="6" style="text-align:center; color:var(--text-muted)">No attendance records found.</td></tr>';
             return;
         }
-        
+
         records.forEach(r => {
+            const statusClass = escapeHtml((r.status || '').toLowerCase().replace(/\s+/g, '-'));
             const tr = document.createElement('tr');
             tr.innerHTML = `
-                <td><strong>${r.employee_name}</strong></td>
-                <td>${r.employee_code}</td>
-                <td>${r.date}</td>
-                <td>${r.clock_in}</td>
-                <td>${r.clock_out === 'Active' ? '<span class="pulse-ring" style="width:8px; height:8px; display:inline-block; border-radius:50%; background-color:var(--primary-color)"></span> Clocked In' : r.clock_out}</td>
-                <td><span class="status-badge ${r.status.toLowerCase().replace(' ', '-')}">${r.status}</span></td>
+                <td><strong>${escapeHtml(r.employee_name)}</strong></td>
+                <td>${escapeHtml(r.employee_code)}</td>
+                <td>${escapeHtml(r.date)}</td>
+                <td>${escapeHtml(r.clock_in)}</td>
+                <td>${r.clock_out === 'Active' ? '<span class="pulse-ring" style="width:8px; height:8px; display:inline-block; border-radius:50%; background-color:var(--primary-color)"></span> Clocked In' : escapeHtml(r.clock_out)}</td>
+                <td><span class="status-badge ${statusClass}">${escapeHtml(r.status)}</span></td>
             `;
             tbody.appendChild(tr);
         });
@@ -1734,55 +1844,42 @@ async function loadDailyOrganizationLog() {
 
 async function renderAttendanceCalendar(empId) {
     try {
-        // Fetch all attendance logs
-        const response = await fetch('/api/attendance/');
-        const records = await response.json();
-        
-        const emp = appState.employees.find(e => e.id == empId);
-        if (!emp) return;
-        
-        // Filter records for this employee
-        const empRecords = records.filter(r => r.employee_code === emp.employee_id || r.employee_id == emp.id);
-        
+        const response = await apiFetch(`/api/attendance/?employee_id=${encodeURIComponent(empId)}`);
+        if (!response.ok) return;
+        const empRecords = await response.json();
+
         const calendarGrid = document.getElementById('calendar-days-grid');
         calendarGrid.innerHTML = '';
-        
+
         const now = new Date();
         const year = now.getFullYear();
-        const month = now.getMonth(); // 0-indexed
-        
-        // Set Month Title
-        const monthNames = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+        const month = now.getMonth();
+
+        const monthNames = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
         document.getElementById('attendance-month-title').innerText = `${monthNames[month]} ${year}`;
-        
-        // Days count & start weekday
+
         const firstDayIndex = new Date(year, month, 1).getDay();
         const totalDays = new Date(year, month + 1, 0).getDate();
-        
-        // Render Empty cells for offset
+
         for (let i = 0; i < firstDayIndex; i++) {
             const emptyCell = document.createElement('div');
             emptyCell.className = 'calendar-day empty';
             calendarGrid.appendChild(emptyCell);
         }
-        
-        // Render Days of Month
+
         for (let day = 1; day <= totalDays; day++) {
             const cell = document.createElement('div');
             cell.className = 'calendar-day';
-            
+
             const cellDateStr = `${year}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
-            
-            // Find if employee had record on this date
             const record = empRecords.find(r => r.date === cellDateStr);
-            
+
             let statusDot = '';
             if (record) {
-                // Adjust class name spacing for leaves
-                const formattedStatus = record.status.replace(' ', '-');
-                statusDot = `<span class="calendar-day-status-dot ${formattedStatus}" title="${record.status}: Clock In: ${record.clock_in}"></span>`;
+                const formattedStatus = escapeHtml(record.status.replace(/\s+/g, '-'));
+                statusDot = `<span class="calendar-day-status-dot ${formattedStatus}" title="${escapeHtml(record.status)}: Clock In: ${escapeHtml(record.clock_in)}"></span>`;
             }
-            
+
             cell.innerHTML = `
                 ${statusDot}
                 <span>${day}</span>
@@ -1796,12 +1893,16 @@ async function renderAttendanceCalendar(empId) {
 
 // 10. PAYROLL PORTAL
 async function loadPayrollPortal() {
-    await fetchEmployees();
-    populateEmployeeDropdowns();
-    
-    // Auto-select and lock selector for employee logins
+    if (appState.currentUser && appState.currentUser.role === 'admin') {
+        await fetchEmployees();
+        populateEmployeeDropdowns();
+    } else {
+        await fetchMyEmployeeRecord();
+    }
+
     const payEmpSel = document.getElementById('payroll-emp-select');
     if (appState.currentUser && appState.currentUser.role === 'employee') {
+        payEmpSel.innerHTML = `<option value="${appState.currentUser.id}">${escapeHtml(appState.currentUser.name)} (${escapeHtml(appState.currentUser.code || '')})</option>`;
         payEmpSel.value = appState.currentUser.id;
         payEmpSel.disabled = true;
         populatePayrollMonthsForEmployee(appState.currentUser.id);
@@ -1819,42 +1920,36 @@ function populatePayrollMonthsForEmployee(empId) {
     const select = document.getElementById('payroll-month');
     if (!select) return;
     select.innerHTML = '';
-    
+
     if (!empId) {
         select.innerHTML = '<option value="">-- Choose Employee First --</option>';
         return;
     }
-    
-    // Find selected employee
+
     const emp = appState.employees.find(e => e.id == empId);
-    if (!emp) {
+    const joinDate = emp ? parseLocalDate(emp.date_joined) : null;
+    if (!emp || !joinDate) {
         select.innerHTML = '<option value="">-- Choose Employee First --</option>';
         return;
     }
-    
-    // Parse joining date
-    const joinDate = new Date(emp.date_joined);
+
     const joinYear = joinDate.getFullYear();
-    const joinMonth = joinDate.getMonth(); // 0-indexed
-    
-    const monthNames = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    const joinMonth = joinDate.getMonth();
+
+    const monthNames = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
     const today = new Date();
-    
-    // Generate months from current month backwards
+
     let count = 0;
-    for (let i = 0; i < 24; i++) { // look up to 2 years back
+    for (let i = 0; i < 24; i++) {
         const date = new Date(today.getFullYear(), today.getMonth() - i, 1);
         const monthVal = date.getMonth();
         const yearVal = date.getFullYear();
-        
-        // If the month is before joining date, stop generating options!
+
         if (yearVal < joinYear || (yearVal === joinYear && monthVal < joinMonth)) {
             break;
         }
-        
-        const monthName = monthNames[monthVal];
-        const val = `${monthName} ${yearVal}`;
-        
+
+        const val = `${monthNames[monthVal]} ${yearVal}`;
         const opt = document.createElement('option');
         opt.value = val;
         opt.innerText = val;
@@ -1862,49 +1957,48 @@ function populatePayrollMonthsForEmployee(empId) {
         select.appendChild(opt);
         count++;
     }
-    
+
     if (count === 0) {
-        // Fallback in case of future joining date
-        const joinMonthName = monthNames[joinMonth];
-        const val = `${joinMonthName} ${joinYear}`;
-        select.innerHTML = `<option value="${val}">${val}</option>`;
+        const val = `${monthNames[joinMonth]} ${joinYear}`;
+        select.innerHTML = `<option value="${escapeHtml(val)}">${escapeHtml(val)}</option>`;
     }
 }
 
 async function generatePayrollSlip(e) {
     e.preventDefault();
-    
+
     const empId = document.getElementById('payroll-emp-select').value;
     if (!empId) return;
-    
+
     const selectedMonth = document.getElementById('payroll-month').value;
-    
+
     try {
-        const response = await fetch(`/api/payroll/?employee_id=${empId}&month_year=${encodeURIComponent(selectedMonth)}`);
+        const response = await apiFetch(`/api/payroll/?employee_id=${encodeURIComponent(empId)}&month_year=${encodeURIComponent(selectedMonth)}`);
         const data = await response.json();
-        
+
         if (response.ok) {
             document.getElementById('payslip-preview-empty').classList.add('hidden');
             const content = document.getElementById('payslip-content');
             content.classList.remove('hidden');
-            
+
+            const orgName = document.getElementById('settings-org-name').value || 'Smart HRMS';
             content.innerHTML = `
-                <div class="payslip-org-name">${document.getElementById('settings-org-name').value}</div>
+                <div class="payslip-org-name">${escapeHtml(orgName)}</div>
                 <div style="text-align:center; font-size:0.8rem; color:var(--text-muted); margin-top:4px;">Official Earnings Statement</div>
-                
+
                 <div class="payslip-meta-row">
                     <div>
-                        <div class="payslip-meta-item"><span>Employee Name:</span> <strong>${data.employee_name}</strong></div>
-                        <div class="payslip-meta-item"><span>Designation / Role:</span> <span>${data.role}</span></div>
-                        <div class="payslip-meta-item"><span>Department:</span> <span>${data.department}</span></div>
+                        <div class="payslip-meta-item"><span>Employee Name:</span> <strong>${escapeHtml(data.employee_name)}</strong></div>
+                        <div class="payslip-meta-item"><span>Designation / Role:</span> <span>${escapeHtml(data.role)}</span></div>
+                        <div class="payslip-meta-item"><span>Department:</span> <span>${escapeHtml(data.department)}</span></div>
                     </div>
                     <div style="border-left: 1px solid var(--border-color); padding-left:16px;">
-                        <div class="payslip-meta-item"><span>Employee ID:</span> <strong>${data.employee_id}</strong></div>
-                        <div class="payslip-meta-item"><span>Pay Statement Month:</span> <span>${data.month_year}</span></div>
+                        <div class="payslip-meta-item"><span>Employee ID:</span> <strong>${escapeHtml(data.employee_id)}</strong></div>
+                        <div class="payslip-meta-item"><span>Pay Statement Month:</span> <span>${escapeHtml(data.month_year)}</span></div>
                         <div class="payslip-meta-item"><span>Bank Account:</span> <span>SBI ************</span></div>
                     </div>
                 </div>
-                
+
                 <div class="payslip-details-grid">
                     <div>
                         <h4>Earnings & Allowances</h4>
@@ -1928,7 +2022,7 @@ async function generatePayrollSlip(e) {
                         </table>
                     </div>
                 </div>
-                
+
                 <div class="payslip-footer-row">
                     <div>
                         <div style="font-size:0.75rem; color:var(--text-muted); text-transform:uppercase;">Net Salary Disbursed (A - B)</div>
@@ -1940,68 +2034,77 @@ async function generatePayrollSlip(e) {
                     </div>
                 </div>
             `;
-            
-            // Hide selection panel and expand payslip to full view
+
             document.querySelector('.selection-card').classList.add('hidden');
             document.querySelector('.payroll-body-layout').style.gridTemplateColumns = '1fr';
             document.getElementById('btn-payroll-back').classList.remove('hidden');
-            
+
             showToast(`Payslip generated for ${data.employee_name}!`, 'success');
         } else {
-            showToast(data.message, 'danger');
+            showToast(data.message || 'Error generating payslip', 'danger');
         }
     } catch (e) {
         showToast('Error generating payslip', 'danger');
     }
 }
 
-// Reset full-screen payroll view back to selection panel
 function resetPayrollView() {
     document.querySelector('.selection-card').classList.remove('hidden');
     document.querySelector('.payroll-body-layout').style.gridTemplateColumns = '';
     document.getElementById('btn-payroll-back').classList.add('hidden');
-    
-    // Clear payslip content and reset empty state
+
     document.getElementById('payslip-content').classList.add('hidden');
     document.getElementById('payslip-preview-empty').classList.remove('hidden');
     document.getElementById('payroll-generation-form').reset();
+
+    if (appState.currentUser && appState.currentUser.role === 'employee') {
+        const payEmpSel = document.getElementById('payroll-emp-select');
+        payEmpSel.value = appState.currentUser.id;
+        populatePayrollMonthsForEmployee(appState.currentUser.id);
+    }
 }
 
 // Render regular employee profile page tab
 async function renderMyProfilePage() {
     const user = appState.currentUser;
-    if (!user) return;
-    
+    if (!user || user.role !== 'employee') return;
+
     try {
-        const response = await fetch(`/api/employees/${user.id}/`);
+        const response = await apiFetch(`/api/employees/${user.id}/`);
+        if (!response.ok) {
+            showToast('Failed to load profile details.', 'danger');
+            return;
+        }
         const emp = await response.json();
-        
+
         const container = document.getElementById('my-profile-page-content');
         if (!container) return;
-        
-        const initials = `${emp.first_name[0] || ''}${emp.last_name[0] || ''}`.toUpperCase();
-        
+
+        const initials = `${(emp.first_name || '')[0] || ''}${(emp.last_name || '')[0] || ''}`.toUpperCase();
+        const stats = emp.leave_stats || { pending: 0, paid_used: 0, sick_used: 0, parental_used: 0 };
+        const statusClass = escapeHtml((emp.status || 'Active').toLowerCase().replace(/\s+/g, '-'));
+
         container.innerHTML = `
             <div class="profile-preview-header">
-                <div class="profile-avatar-big">${initials}</div>
+                <div class="profile-avatar-big">${escapeHtml(initials)}</div>
                 <div class="profile-meta-main">
-                    <h3>${emp.first_name} ${emp.last_name}</h3>
-                    <p class="text-muted" style="font-size:0.95rem; margin-top:2px;">${emp.role} &bull; ${emp.department_name}</p>
-                    <span class="status-badge ${emp.status.toLowerCase().replace(' ', '-')}">${emp.status}</span>
+                    <h3>${escapeHtml(emp.first_name)} ${escapeHtml(emp.last_name)}</h3>
+                    <p class="text-muted" style="font-size:0.95rem; margin-top:2px;">${escapeHtml(emp.role)} &bull; ${escapeHtml(emp.department_name)}</p>
+                    <span class="status-badge ${statusClass}">${escapeHtml(emp.status)}</span>
                 </div>
             </div>
             <div class="profile-grid-details">
                 <div class="profile-detail-field">
                     <span>Employee Code</span>
-                    <span>${emp.employee_id}</span>
+                    <span>${escapeHtml(emp.employee_id)}</span>
                 </div>
                 <div class="profile-detail-field">
                     <span>Work Email</span>
-                    <span>${emp.email}</span>
+                    <span>${escapeHtml(emp.email)}</span>
                 </div>
                 <div class="profile-detail-field">
                     <span>Contact Number</span>
-                    <span>${emp.phone || 'Not Provided'}</span>
+                    <span>${escapeHtml(emp.phone) || 'Not Provided'}</span>
                 </div>
                 <div class="profile-detail-field">
                     <span>Monthly Basic Salary</span>
@@ -2009,20 +2112,41 @@ async function renderMyProfilePage() {
                 </div>
                 <div class="profile-detail-field">
                     <span>Date of Joining</span>
-                    <span>${emp.date_joined}</span>
+                    <span>${escapeHtml(emp.date_joined)}</span>
                 </div>
                 <div class="profile-detail-field">
                     <span>Role Tenure</span>
-                    <span>${calculateTenure(emp.date_joined)}</span>
+                    <span>${escapeHtml(calculateTenure(emp.date_joined))}</span>
                 </div>
                 <div class="profile-detail-field">
                     <span>Work Shift</span>
-                    <span>${emp.shift_name} (${emp.shift_start} - ${emp.shift_end})</span>
+                    <span>${escapeHtml(emp.shift_name)} (${escapeHtml(emp.shift_start)} - ${escapeHtml(emp.shift_end)})</span>
                 </div>
             </div>
             <div class="profile-bio-box">
                 <h4 style="font-family:var(--font-heading); margin-bottom:8px; font-size:0.9rem;">Professional Biography / Skills</h4>
-                <p>${emp.bio || 'No professional bio added yet.'}</p>
+                <p>${escapeHtml(emp.bio) || 'No professional bio added yet.'}</p>
+            </div>
+            <div class="profile-leave-stats-box" style="margin-top:20px; border-top:1px solid var(--border-color); padding-top:20px;">
+                <h4 style="font-family:var(--font-heading); margin-bottom:12px; font-size:0.95rem;">Leave Balances & Usage</h4>
+                <div class="profile-grid-details" style="grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 12px;">
+                    <div class="profile-detail-field">
+                        <span>Pending Requests</span>
+                        <strong>${stats.pending} Request(s)</strong>
+                    </div>
+                    <div class="profile-detail-field">
+                        <span>Paid Leave Used</span>
+                        <strong>${stats.paid_used} / 18 Days</strong>
+                    </div>
+                    <div class="profile-detail-field">
+                        <span>Sick Leave Used</span>
+                        <strong>${stats.sick_used} / 10 Days</strong>
+                    </div>
+                    <div class="profile-detail-field">
+                        <span>Parental Leave Used</span>
+                        <strong>${stats.parental_used} / 12 Days</strong>
+                    </div>
+                </div>
             </div>
         `;
     } catch (e) {
@@ -2030,10 +2154,10 @@ async function renderMyProfilePage() {
     }
 }
 
-// Fetch next available unique employee ID from backend
 async function fetchNextEmployeeId() {
     try {
-        const response = await fetch('/api/employees/next-id/');
+        const response = await apiFetch('/api/employees/next-id/');
+        if (!response.ok) return;
         const data = await response.json();
         const input = document.getElementById('form-emp-code');
         if (input) {
@@ -2044,14 +2168,14 @@ async function fetchNextEmployeeId() {
     }
 }
 
-// Render dynamic notifications dropdown list
+// Render dynamic notifications safely
 function renderNotifications(notifications) {
-    const listContainer = document.querySelector('.dropdown-content');
+    const listContainer = document.querySelector('#notification-dropdown .dropdown-content');
     const badge = document.querySelector('.notification-badge');
-    
+
     if (!listContainer) return;
     listContainer.innerHTML = '';
-    
+
     if (!notifications || notifications.length === 0) {
         listContainer.innerHTML = '<div class="dropdown-empty-state" style="padding:16px; text-align:center; color:var(--text-muted); font-size:0.8rem;">No new notifications.</div>';
         if (badge) {
@@ -2060,65 +2184,83 @@ function renderNotifications(notifications) {
         }
         return;
     }
-    
-    // Set badge count
+
+    const signature = notifications.map(n => `${n.type}:${n.id}:${n.status}`).join('|');
+    if (signature !== appState.lastNotifSignature) {
+        appState.lastNotifSignature = signature;
+        appState.notificationsRead = false;
+    }
+
     if (badge) {
         badge.innerText = notifications.length;
-        badge.classList.remove('hidden');
+        if (appState.notificationsRead) {
+            badge.classList.add('hidden');
+        } else {
+            badge.classList.remove('hidden');
+        }
     }
-    
+
     notifications.forEach(n => {
         const item = document.createElement('div');
-        item.className = 'notification-item unread';
-        
+        item.className = appState.notificationsRead ? 'notification-item' : 'notification-item unread';
+
         let iconHtml = '<i data-lucide="bell"></i>';
+        let messageHtml = '';
         if (n.type === 'leave') {
             iconHtml = '<i data-lucide="calendar"></i>';
+            if (appState.currentUser && appState.currentUser.role === 'employee') {
+                messageHtml = `Your leave request for ${escapeHtml(n.leave_type)} was <strong>${escapeHtml(n.status)}</strong>.`;
+            } else {
+                messageHtml = `New leave request from <strong>${escapeHtml(n.employee_name)}</strong>.`;
+            }
         } else if (n.type === 'attendance') {
             iconHtml = '<i data-lucide="clock"></i>';
+            messageHtml = `<strong>${escapeHtml(n.employee_name)}</strong> clocked in ${escapeHtml(n.status || 'Late')} today.`;
+        } else {
+            messageHtml = escapeHtml(n.message || 'System update.');
         }
-        
+
         item.innerHTML = `
-            <div class="notif-icon ${n.type || 'info'}">${iconHtml}</div>
+            <div class="notif-icon ${escapeHtml(n.type === 'attendance' ? 'att' : (n.type || 'info'))}">${iconHtml}</div>
             <div class="notif-body">
-                <p>${n.message}</p>
-                <span>${n.time}</span>
+                <p>${messageHtml}</p>
+                <span>${escapeHtml(n.time)}</span>
             </div>
         `;
         listContainer.appendChild(item);
     });
-    
-    lucide.createIcons();
+
+    if (window.lucide) lucide.createIcons();
 }
 
-// Render dynamic recent check-in/out logs on the dashboard
 function renderDashboardAttendanceLogs(logs) {
     const tbody = document.getElementById('dashboard-attendance-table-body');
     if (!tbody) return;
     tbody.innerHTML = '';
-    
+
     if (!logs || logs.length === 0) {
         tbody.innerHTML = '<tr><td colspan="6" style="text-align:center; color:var(--text-muted)">No check-in logs found.</td></tr>';
         return;
     }
-    
+
     logs.forEach(l => {
         const tr = document.createElement('tr');
-        let clockOutText = l.clock_out;
+        const statusClass = escapeHtml((l.status || '').toLowerCase().replace(/\s+/g, '-'));
+        let clockOutText = escapeHtml(l.clock_out);
         if (l.clock_out === 'Active') {
             clockOutText = '<span class="pulse-ring" style="width:8px; height:8px; display:inline-block; border-radius:50%; background-color:var(--primary-color)"></span> Clocked In';
         }
-        
+
         tr.innerHTML = `
             <td>
-                <div style="font-weight:600;">${l.employee_name}</div>
-                <div style="font-size:0.72rem; color:var(--text-muted)">${l.employee_code}</div>
+                <div style="font-weight:600;">${escapeHtml(l.employee_name)}</div>
+                <div style="font-size:0.72rem; color:var(--text-muted)">${escapeHtml(l.employee_code)}</div>
             </td>
-            <td>${l.date}</td>
-            <td><strong>${l.clock_in}</strong></td>
+            <td>${escapeHtml(l.date)}</td>
+            <td><strong>${escapeHtml(l.clock_in)}</strong></td>
             <td><strong>${clockOutText}</strong></td>
-            <td>${l.duration}</td>
-            <td><span class="status-badge ${l.status.toLowerCase().replace(' ', '-')}">${l.status}</span></td>
+            <td>${escapeHtml(l.duration)}</td>
+            <td><span class="status-badge ${statusClass}">${escapeHtml(l.status)}</span></td>
         `;
         tbody.appendChild(tr);
     });
@@ -2127,11 +2269,11 @@ function renderDashboardAttendanceLogs(logs) {
 // --- CAREERS MANAGER MODULE ---
 async function loadCareersManagement() {
     try {
-        const response = await fetch('/api/careers/');
+        const response = await apiFetch('/api/careers/');
+        if (!response.ok) return;
         const data = await response.json();
         appState.careers = data;
-        
-        // Populate department dropdown inside career modal
+
         const deptSelect = document.getElementById('form-career-dept');
         if (deptSelect && deptSelect.options.length <= 1) {
             deptSelect.innerHTML = '<option value="">-- Choose Department --</option>';
@@ -2142,7 +2284,7 @@ async function loadCareersManagement() {
                 deptSelect.appendChild(opt);
             });
         }
-        
+
         renderCareersTable(data);
     } catch (e) {
         showToast('Failed to load careers registry.', 'danger');
@@ -2153,38 +2295,39 @@ function renderCareersTable(careers) {
     const tbody = document.getElementById('careers-table-body');
     if (!tbody) return;
     tbody.innerHTML = '';
-    
+
     if (!careers || careers.length === 0) {
         tbody.innerHTML = '<tr><td colspan="5" style="text-align:center; color:var(--text-muted)">No recruitment postings active.</td></tr>';
         return;
     }
-    
+
     careers.forEach(c => {
+        const statusClass = escapeHtml((c.status || '').toLowerCase());
         const tr = document.createElement('tr');
         tr.innerHTML = `
-            <td><strong>${c.title}</strong></td>
-            <td>${c.department_name}</td>
-            <td>${c.experience}</td>
-            <td><span class="status-badge ${c.status.toLowerCase()}">${c.status}</span></td>
+            <td><strong>${escapeHtml(c.title)}</strong></td>
+            <td>${escapeHtml(c.department_name)}</td>
+            <td>${escapeHtml(c.experience)}</td>
+            <td><span class="status-badge ${statusClass}">${escapeHtml(c.status)}</span></td>
             <td>
                 <button class="table-action-btn" onclick="openCareerModal(true, ${c.id})" title="Edit Opening"><i data-lucide="edit-3"></i></button>
-                <button class="table-action-btn" onclick="deleteCareer(${c.id})" title="Delete Posting" style="color:var(--danger-color)"><i data-lucide="trash-2"></i></button>
+                <button class="table-action-btn delete-action-btn" onclick="deleteCareer(${c.id})" title="Delete Posting"><i data-lucide="trash-2"></i></button>
             </td>
         `;
         tbody.appendChild(tr);
     });
-    lucide.createIcons();
+    if (window.lucide) lucide.createIcons();
 }
 
 function openCareerModal(isEdit, careerId) {
     const modal = document.getElementById('career-modal');
     if (!modal) return;
-    
+
     const title = document.getElementById('career-modal-title');
     const form = document.getElementById('career-form');
     form.reset();
     document.getElementById('form-career-id-db').value = '';
-    
+
     if (isEdit && careerId) {
         title.innerText = 'Modify Job Opening';
         const job = appState.careers.find(c => c.id == careerId);
@@ -2198,7 +2341,7 @@ function openCareerModal(isEdit, careerId) {
     } else {
         title.innerText = 'Add Job Opening';
     }
-    
+
     modal.classList.add('active');
 }
 
@@ -2211,25 +2354,25 @@ async function saveCareerForm(e) {
     e.preventDefault();
     const dbId = document.getElementById('form-career-id-db').value;
     const isEdit = dbId !== '';
-    
+
     const payload = {
         title: document.getElementById('form-career-title').value.trim(),
         department_id: document.getElementById('form-career-dept').value,
         experience: document.getElementById('form-career-exp').value.trim(),
         status: document.getElementById('form-career-status').value
     };
-    
+
     const url = isEdit ? `/api/careers/${dbId}/` : '/api/careers/';
     const method = isEdit ? 'PUT' : 'POST';
-    
+
     try {
-        const response = await fetch(url, {
+        const response = await apiFetch(url, {
             method: method,
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
         });
         const data = await response.json();
-        
+
         if (response.ok) {
             showToast(isEdit ? 'Position updated successfully!' : 'New job position posted successfully!', 'success');
             closeCareerModal();
@@ -2245,13 +2388,16 @@ async function saveCareerForm(e) {
 
 async function deleteCareer(id) {
     if (!confirm('Are you sure you want to delete this job opening?')) return;
-    
+
     try {
-        const response = await fetch(`/api/careers/${id}/`, { method: 'DELETE' });
+        const response = await apiFetch(`/api/careers/${id}/`, { method: 'DELETE' });
         if (response.ok) {
             showToast('Job opening removed.', 'success');
             await loadCareersManagement();
             await refreshDashboard();
+        } else {
+            const data = await response.json().catch(() => ({}));
+            showToast(data.message || 'Failed to delete job opening.', 'danger');
         }
     } catch (e) {
         showToast('Failed to delete job opening.', 'danger');
@@ -2274,37 +2420,36 @@ function closeChangePasswordModal() {
 
 async function submitChangePasswordForm(e) {
     e.preventDefault();
-    
+
     const oldPassword = document.getElementById('change-pwd-old').value;
     const newPassword = document.getElementById('change-pwd-new').value;
     const confirmPassword = document.getElementById('change-pwd-confirm').value;
-    
+
     if (newPassword.length < 4) {
         showToast('New password must be at least 4 characters long.', 'warning');
         return;
     }
-    
+
     if (newPassword !== confirmPassword) {
         showToast('Confirm password does not match.', 'warning');
         return;
     }
-    
+
     const user = appState.currentUser;
     if (!user) return;
     const targetId = (user.id !== undefined && user.id !== null) ? user.id : 0;
-    
+
     try {
-        const response = await fetch(`/api/employees/${targetId}/change-password/`, {
+        const response = await apiFetch(`/api/employees/${targetId}/change-password/`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 old_password: oldPassword,
-                new_password: newPassword,
-                is_admin: user.role === 'admin'
+                new_password: newPassword
             })
         });
         const data = await response.json();
-        
+
         if (response.ok) {
             showToast('Password changed successfully!', 'success');
             closeChangePasswordModal();
@@ -2315,4 +2460,3 @@ async function submitChangePasswordForm(e) {
         showToast('API Connection Error', 'danger');
     }
 }
-

@@ -6,6 +6,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Smart HR - Intelligent HRMS Portal</title>
     <meta name="description" content="Intelligent Human Resource Management System with real-time analytics, automated workflows, and data-driven payroll.">
+    <meta name="csrf-token" content="{{ csrf_token }}">
     <!-- Google Fonts -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -13,7 +14,7 @@
     <!-- Lucide Icons -->
     <script src="https://unpkg.com/lucide@latest"></script>
     <!-- Custom Style -->
-    <link rel="stylesheet" href="{% static 'css/style.css' %}?v=4.0">
+    <link rel="stylesheet" href="{% static 'css/style.css' %}?v=5.0">
 </head>
 <body>
     <!-- Login Landing Page Overlay -->
@@ -119,6 +120,7 @@
                 </div>
             </div>
         </aside>
+        <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
 
         <!-- Main Content Area -->
         <main class="main-layout">
@@ -136,7 +138,7 @@
 
                 <div class="header-right">
                     <!-- Global Search -->
-                    <div class="search-bar">
+                    <div class="search-bar admin-only">
                         <i data-lucide="search"></i>
                         <input type="text" id="global-search" placeholder="Search employees, roles, tasks...">
                     </div>
@@ -151,28 +153,15 @@
                     <div class="dropdown-wrapper">
                         <button class="icon-btn" id="notification-btn" title="Notifications">
                             <i data-lucide="bell"></i>
-                            <span class="badge notification-badge">2</span>
+                            <span class="badge notification-badge hidden">0</span>
                         </button>
                         <div class="dropdown-menu notification-menu" id="notification-dropdown">
                             <div class="dropdown-header">
                                 <h3>Notifications</h3>
-                                <a href="#" id="clear-notifications">Mark all read</a>
+                                <a href="javascript:void(0)" id="clear-notifications">Mark all read</a>
                             </div>
                             <div class="dropdown-content">
-                                <div class="notification-item unread">
-                                    <div class="notif-icon att"><i data-lucide="clock"></i></div>
-                                    <div class="notif-body">
-                                        <p>3 employees clocked in late today.</p>
-                                        <span>5 mins ago</span>
-                                    </div>
-                                </div>
-                                <div class="notification-item unread">
-                                    <div class="notif-icon leave"><i data-lucide="calendar"></i></div>
-                                    <div class="notif-body">
-                                        <p>New leave request from <strong>Sarah Connor</strong>.</p>
-                                        <span>2 hours ago</span>
-                                    </div>
-                                </div>
+                                <div class="dropdown-empty-state" style="padding:16px; text-align:center; color:var(--text-muted); font-size:0.8rem;">No new notifications.</div>
                             </div>
                         </div>
                     </div>
@@ -184,7 +173,7 @@
                         </button>
                         <div class="dropdown-menu user-dropdown" id="user-dropdown">
                             <ul>
-                                <li><a href="#"><i data-lucide="user"></i> My Profile</a></li>
+                                <li><a href="javascript:void(0)" id="user-menu-profile-link"><i data-lucide="user"></i> My Profile</a></li>
                                 <li><a href="javascript:void(0)" onclick="openPage('settings')"><i data-lucide="settings"></i> Settings</a></li>
                                 <li class="divider"></li>
                                 <li><a href="javascript:void(0)" id="btn-logout"><i data-lucide="log-out"></i> Logout</a></li>
@@ -732,7 +721,7 @@
                         </div>
                     </div>
                     
-                    <div class="dashboard-card max-width-card" style="margin-top: 24px;">
+                    <div class="dashboard-card" style="margin-top: 24px;">
                         <div class="card-body scroll-table-container">
                             <table class="data-table" id="careers-table">
                                 <thead>
@@ -937,6 +926,6 @@
     </div>
 
     <!-- Load Client Application logic -->
-    <script src="{% static 'js/app.js' %}?v=3.0"></script>
+    <script src="{% static 'js/app.js' %}?v=4.0"></script>
 </body>
 </html>
