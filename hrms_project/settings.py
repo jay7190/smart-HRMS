@@ -159,11 +159,18 @@ else:
             import tempfile
             tmp_dir = Path(tempfile.gettempdir())
             tmp_db = tmp_dir / 'db.sqlite3'
-            if not tmp_db.exists() and sqlite_path.exists():
-                try:
-                    shutil.copyfile(sqlite_path, tmp_db)
-                except Exception as e:
-                    print(f"Error copying db.sqlite3 to {tmp_db}: {e}", file=sys.stderr)
+            if sqlite_path.exists():
+                needs_copy = not tmp_db.exists()
+                if not needs_copy:
+                    try:
+                        needs_copy = sqlite_path.stat().st_mtime > tmp_db.stat().st_mtime or sqlite_path.stat().st_size != tmp_db.stat().st_size
+                    except OSError:
+                        needs_copy = True
+                if needs_copy:
+                    try:
+                        shutil.copyfile(sqlite_path, tmp_db)
+                    except Exception as e:
+                        print(f"Error copying db.sqlite3 to {tmp_db}: {e}", file=sys.stderr)
             if tmp_db.exists():
                 sqlite_path = tmp_db
 

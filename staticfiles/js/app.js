@@ -2528,7 +2528,9 @@ async function loadAuditLogs() {
     try {
         const response = await apiFetch(`/api/audit-logs/?${params.toString()}`);
         if (!response.ok) {
-            if (tbody) tbody.innerHTML = '<tr><td colspan="8" style="text-align:center; color:var(--danger-color)">Failed to load log history.</td></tr>';
+            const errData = await response.json().catch(() => ({}));
+            const errMsg = errData.message || `Failed to load log history (HTTP ${response.status}).`;
+            if (tbody) tbody.innerHTML = `<tr><td colspan="8" style="text-align:center; color:var(--danger-color)">${escapeHtml(errMsg)}</td></tr>`;
             return;
         }
         const data = await response.json();
